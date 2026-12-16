@@ -1,4 +1,5 @@
 #include "replay-frame-worker.h"
+#include "PlaybackController.h"
 #include "VideoDecoder.h"
 
 #include <util/platform.h>
@@ -10,14 +11,19 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -41,36 +47,10 @@ int color_space(const AVFrame &frame)
 	}
 }
 
-bool decode_first_frame(const std::string &path, Image &image, std::string &error)
-{
-	const auto local_path = std::filesystem::u8path(path);
-	std::error_code ec;
-	if (!local_path.is_absolute() || local_path.root_name().native().size() != 2 ||
-		!std::filesystem::is_regular_file(local_path, ec)) {
-		error = ec ? "Cannot access local file: " + ec.message() : "Select an existing local file";
-		return false;
-	}
+using Scaler = std::unique_ptr<SwsContext, decltype(&sws_freeContext)>;
 
-	replaycore::VideoDecoder decoder;
-	if (!decoder.openFile(path)) {
-		error = decoder.lastError();
-		return false;
-	}
-	const AVFrame *frame = nullptr;
-	for (;;) {
-		const auto result = decoder.readNextFrame();
-		if (result != replaycore::VideoDecoder::ReadResult::Frame) {
-			error = result == replaycore::VideoDecoder::ReadResult::Error ? decoder.lastError() : "Video contains no valid frames";
-			return false;
-		}
-		frame = decoder.frame();
-		if (!frame) {
-			error = "Decoder returned a missing frame";
-			return false;
-		}
-		if (!(frame->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD)))
-			break;
-	}
+bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::string &error)
+{
 	if (frame->width <= 0 || frame->height <= 0) {
 		error = "Decoded frame has invalid dimensions";
 		return false;
@@ -86,9 +66,9 @@ bool decode_first_frame(const std::string &path, Image &image, std::string &erro
 		error = "Decoded frame is too large to convert";
 		return false;
 	}
-	std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scaler(
-		sws_getContext(frame->width, frame->height, format, frame->width, frame->height,
-				   AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr), sws_freeContext);
+	scaler.reset(sws_getCachedContext(scaler.release(), frame->width, frame->height, format,
+					 frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_BILINEAR,
+					 nullptr, nullptr, nullptr));
 	if (!scaler) {
 		error = "Could not initialize pixel conversion";
 		return false;
@@ -131,8 +111,6 @@ public:
 		std::string next = path ? path : "";
 		{
 			std::lock_guard lock(mutex_);
-			if (next == path_)
-				return;
 			path_ = std::move(next);
 			++generation_;
 			obs_source_output_video(source_, nullptr);
@@ -141,6 +119,91 @@ public:
 	}
 
 private:
+	void play(const std::string &path, uint64_t generation)
+	{
+		const auto local_path = std::filesystem::u8path(path);
+		std::error_code ec;
+		if (!local_path.is_absolute() || local_path.root_name().native().size() != 2 ||
+			!std::filesystem::is_regular_file(local_path, ec)) {
+			blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(),
+				 ec ? ec.message().c_str() : "Select an existing local file");
+			return;
+		}
+
+		replaycore::VideoDecoder decoder;
+		if (!decoder.openFile(path)) {
+			blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
+			return;
+		}
+		replaycore::PlaybackController clock;
+		Scaler scaler(nullptr, sws_freeContext);
+		Image image;
+		bool presented = false;
+		for (;;) {
+			{
+				std::lock_guard lock(mutex_);
+				if (stopping_ || generation != generation_)
+					return;
+			}
+			const auto result = decoder.readNextFrame();
+			if (result != replaycore::VideoDecoder::ReadResult::Frame) {
+				if (result == replaycore::VideoDecoder::ReadResult::Error)
+					blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
+				else if (!presented)
+					blog(LOG_WARNING, "[Pokoto Replay Player] %s: Video contains no valid frames", path.c_str());
+				return;
+			}
+			const AVFrame *decoded = decoder.frame();
+			if (!decoded) {
+				blog(LOG_WARNING, "[Pokoto Replay Player] %s: Decoder returned a missing frame", path.c_str());
+				return;
+			}
+			if (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))
+				continue;
+
+			std::string error;
+			if (!convert_frame(decoded, image, scaler, error)) {
+				blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), error.c_str());
+				return;
+			}
+			const auto target = clock.scheduleFrame(decoder.frameTimestampSeconds());
+			if (!target || !std::isfinite(*target)) {
+				blog(LOG_WARNING, "[Pokoto Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
+				return;
+			}
+
+			std::unique_lock lock(mutex_);
+			for (;;) {
+				if (stopping_ || generation != generation_)
+					return;
+				const auto remaining = clock.secondsUntil(*target);
+				if (!remaining) {
+					blog(LOG_ERROR, "[Pokoto Replay Player] Playback clock unexpectedly paused");
+					return;
+				}
+				if (*remaining <= 0)
+					break;
+				changed_.wait_for(lock, std::chrono::duration<double>(std::min(*remaining, 1.0)));
+			}
+			if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
+				blog(LOG_ERROR, "[Pokoto Replay Player] Output timestamp overflow");
+				return;
+			}
+			obs_source_frame frame = {};
+			frame.data[0] = image.pixels.data();
+			frame.linesize[0] = static_cast<uint32_t>(image.stride);
+			frame.width = static_cast<uint32_t>(image.width);
+			frame.height = static_cast<uint32_t>(image.height);
+			frame.timestamp = std::max(os_gettime_ns(), last_output_timestamp_ + 1);
+			frame.format = VIDEO_FORMAT_RGBA;
+			frame.full_range = true;
+			obs_source_output_video(source_, &frame);
+			last_output_timestamp_ = frame.timestamp;
+			clock.framePresented(decoder.frameDurationSeconds());
+			presented = true;
+		}
+	}
+
 	void run() noexcept
 	{
 		try {
@@ -160,30 +223,11 @@ private:
 				if (path.empty())
 					continue;
 
-				Image image;
-				std::string error;
-				bool success = false;
 				try {
-					success = decode_first_frame(path, image, error);
-				} catch (const std::exception &exception) {
-					error = exception.what();
+					play(path, generation);
+				} catch (const std::exception &error) {
+					blog(LOG_ERROR, "[Pokoto Replay Player] %s: %s", path.c_str(), error.what());
 				}
-				std::lock_guard lock(mutex_);
-				if (stopping_ || generation != generation_)
-					continue;
-				if (!success) {
-					blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), error.c_str());
-					continue;
-				}
-				obs_source_frame frame = {};
-				frame.data[0] = image.pixels.data();
-				frame.linesize[0] = static_cast<uint32_t>(image.stride);
-				frame.width = static_cast<uint32_t>(image.width);
-				frame.height = static_cast<uint32_t>(image.height);
-				frame.timestamp = os_gettime_ns();
-				frame.format = VIDEO_FORMAT_RGBA;
-				frame.full_range = true;
-				obs_source_output_video(source_, &frame);
 			}
 		} catch (const std::exception &error) {
 			blog(LOG_ERROR, "[Pokoto Replay Player] Frame worker failed: %s", error.what());
@@ -197,6 +241,7 @@ private:
 	std::condition_variable changed_;
 	std::string path_;
 	uint64_t generation_ = 0;
+	uint64_t last_output_timestamp_ = 0;
 	bool stopping_ = false;
 	std::thread thread_;
 };
