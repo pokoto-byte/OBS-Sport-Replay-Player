@@ -28,9 +28,11 @@ foreach(required_file
     "${OBS_DEPENDENCIES_DIR}/include/libavformat/avformat.h"
     "${OBS_DEPENDENCIES_DIR}/include/libavcodec/avcodec.h"
     "${OBS_DEPENDENCIES_DIR}/include/libavutil/frame.h"
+    "${OBS_DEPENDENCIES_DIR}/include/libswscale/swscale.h"
     "${OBS_DEPENDENCIES_DIR}/lib/avformat.lib"
     "${OBS_DEPENDENCIES_DIR}/lib/avcodec.lib"
-    "${OBS_DEPENDENCIES_DIR}/lib/avutil.lib")
+    "${OBS_DEPENDENCIES_DIR}/lib/avutil.lib"
+    "${OBS_DEPENDENCIES_DIR}/lib/swscale.lib")
   if(NOT EXISTS "${required_file}")
     message(FATAL_ERROR "Missing ReplayCore or OBS FFmpeg development file: ${required_file}")
   endif()
@@ -50,11 +52,12 @@ target_link_libraries(ReplayCoreOBS PRIVATE
   "${OBS_DEPENDENCIES_DIR}/lib/avcodec.lib"
   "${OBS_DEPENDENCIES_DIR}/lib/avutil.lib")
 
-add_library(pokoto-replay-player MODULE pokoto-replay-player.c)
+add_library(pokoto-replay-player MODULE pokoto-replay-player.c replay-frame-worker.cpp)
 set_target_properties(pokoto-replay-player PROPERTIES PREFIX "")
 target_include_directories(pokoto-replay-player PRIVATE
   "${OBS_SOURCE_DIR}/libobs"
   "${OBS_SOURCE_DIR}/deps/w32-pthreads"
   "${OBS_SDK_DIR}"
   "${OBS_DEPENDENCIES_DIR}/include")
-target_link_libraries(pokoto-replay-player PRIVATE "${OBS_SDK_DIR}/obs.lib" ReplayCoreOBS)
+target_link_libraries(pokoto-replay-player PRIVATE
+  "${OBS_SDK_DIR}/obs.lib" ReplayCoreOBS "${OBS_DEPENDENCIES_DIR}/lib/swscale.lib")

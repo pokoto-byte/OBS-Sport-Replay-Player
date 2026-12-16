@@ -1,0 +1,15 @@
+#pragma once
+
+#include <obs.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void *replay_frame_worker_create(obs_source_t *source);
+void replay_frame_worker_update(void *worker, const char *path);
+void replay_frame_worker_destroy(void *worker);
+
+#ifdef __cplusplus
+}
+#endif
