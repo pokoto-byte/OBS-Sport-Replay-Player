@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -118,7 +119,42 @@ public:
 		changed_.notify_one();
 	}
 
+	void enqueue_speed(bool relative, int value)
+	{
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_)
+				return;
+			if (command_count_ == commands_.size()) {
+				blog(LOG_WARNING, "[Pokoto Replay Player] Speed command queue is full; command rejected");
+				return;
+			}
+			commands_[(command_head_ + command_count_) % commands_.size()] = {relative, value};
+			++command_count_;
+		}
+		changed_.notify_one();
+	}
+
 private:
+	struct SpeedCommand {
+		bool relative = false;
+		int value = 0;
+	};
+
+	void apply_speed_commands(replaycore::PlaybackController &clock)
+	{
+		while (command_count_ != 0) {
+			const auto command = commands_[command_head_];
+			command_head_ = (command_head_ + 1) % commands_.size();
+			--command_count_;
+			if (command.relative)
+				clock.changeSpeed(command.value);
+			else
+				clock.setSpeed(command.value);
+		}
+		speed_ = clock.speed();
+	}
+
 	void play(const std::string &path, uint64_t generation)
 	{
 		const auto local_path = std::filesystem::u8path(path);
@@ -136,6 +172,7 @@ private:
 			return;
 		}
 		replaycore::PlaybackController clock;
+		clock.setSpeed(speed_);
 		Scaler scaler(nullptr, sws_freeContext);
 		Image image;
 		bool presented = false;
@@ -144,6 +181,7 @@ private:
 				std::lock_guard lock(mutex_);
 				if (stopping_ || generation != generation_)
 					return;
+				apply_speed_commands(clock);
 			}
 			const auto result = decoder.readNextFrame();
 			if (result != replaycore::VideoDecoder::ReadResult::Frame) {
@@ -176,6 +214,7 @@ private:
 			for (;;) {
 				if (stopping_ || generation != generation_)
 					return;
+				apply_speed_commands(clock);
 				const auto remaining = clock.secondsUntil(*target);
 				if (!remaining) {
 					blog(LOG_ERROR, "[Pokoto Replay Player] Playback clock unexpectedly paused");
@@ -213,9 +252,14 @@ private:
 				uint64_t generation;
 				{
 					std::unique_lock lock(mutex_);
-					changed_.wait(lock, [&] { return stopping_ || generation_ != handled; });
+					changed_.wait(lock, [&] { return stopping_ || generation_ != handled || command_count_ != 0; });
 					if (stopping_)
 						return;
+					replaycore::PlaybackController clock;
+					clock.setSpeed(speed_);
+					apply_speed_commands(clock);
+					if (generation_ == handled)
+						continue;
 					generation = generation_;
 					handled = generation;
 					path = path_;
@@ -240,6 +284,10 @@ private:
 	std::mutex mutex_;
 	std::condition_variable changed_;
 	std::string path_;
+	std::array<SpeedCommand, 128> commands_{};
+	size_t command_head_ = 0;
+	size_t command_count_ = 0;
+	int speed_ = 100;
 	uint64_t generation_ = 0;
 	uint64_t last_output_timestamp_ = 0;
 	bool stopping_ = false;
@@ -263,6 +311,24 @@ extern "C" void replay_frame_worker_update(void *worker, const char *path)
 		static_cast<FrameWorker *>(worker)->update(path);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Pokoto Replay Player] Could not update file path: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_set_speed(void *worker, int percent)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue_speed(false, percent);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_change_speed(void *worker, int delta)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue_speed(true, delta);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
 	}
 }
 

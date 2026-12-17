@@ -8,6 +8,8 @@ extern "C" {
 
 void *replay_frame_worker_create(obs_source_t *source);
 void replay_frame_worker_update(void *worker, const char *path);
+void replay_frame_worker_set_speed(void *worker, int percent);
+void replay_frame_worker_change_speed(void *worker, int delta);
 void replay_frame_worker_destroy(void *worker);
 
 #ifdef __cplusplus
