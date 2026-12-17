@@ -6,11 +6,14 @@ OBS_DECLARE_MODULE()
 
 struct replay_player {
 	void *worker;
+	bool auto_play_latest;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
 	obs_hotkey_id pause_resume;
 	obs_hotkey_id restart;
 };
+
+static const char *auto_play_latest_key = "auto_play_latest_replay";
 
 static const char *replay_player_get_name(void *type_data)
 {
@@ -53,7 +56,30 @@ static void restart_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, b
 static void replay_player_update(void *data, obs_data_t *settings)
 {
 	struct replay_player *player = data;
-	replay_frame_worker_update(player->worker, obs_data_get_string(settings, "file"));
+	player->auto_play_latest = obs_data_get_bool(settings, auto_play_latest_key);
+	replay_frame_worker_update(player->worker,
+					   player->auto_play_latest ? "" : obs_data_get_string(settings, "file"));
+}
+
+static void replay_player_activate(void *data)
+{
+	struct replay_player *player = data;
+	char path[32768] = {0};
+
+	if (!player->auto_play_latest)
+		return;
+
+	if (replay_buffer_detector_copy_latest_path(path, sizeof(path)))
+		replay_frame_worker_update(player->worker, path);
+	else
+		replay_frame_worker_update(player->worker, "");
+}
+
+static void replay_player_deactivate(void *data)
+{
+	struct replay_player *player = data;
+	if (player->auto_play_latest)
+		replay_frame_worker_update(player->worker, "");
 }
 
 static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
@@ -95,7 +121,13 @@ static obs_properties_t *replay_player_properties(void *data)
 	UNUSED_PARAMETER(data);
 	obs_properties_t *properties = obs_properties_create();
 	obs_properties_add_path(properties, "file", "MP4 file", OBS_PATH_FILE, "MP4 files (*.mp4);;All files (*.*)", NULL);
+	obs_properties_add_bool(properties, auto_play_latest_key, "Auto-play latest replay");
 	return properties;
+}
+
+static void replay_player_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_bool(settings, auto_play_latest_key, false);
 }
 
 bool obs_module_load(void)
@@ -109,6 +141,9 @@ bool obs_module_load(void)
 	info.create = replay_player_create;
 	info.destroy = replay_player_destroy;
 	info.update = replay_player_update;
+	info.get_defaults = replay_player_defaults;
+	info.activate = replay_player_activate;
+	info.deactivate = replay_player_deactivate;
 	info.get_properties = replay_player_properties;
 	obs_register_source(&info);
 	return true;

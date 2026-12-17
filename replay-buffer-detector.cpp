@@ -16,6 +16,15 @@ constexpr const char *detector_log_prefix = "[Pokoto Replay Detector]";
 
 class ReplayBufferDetector {
 public:
+	bool copy_latest_path(char *buffer, size_t capacity)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (latest_path_.empty() || latest_path_.size() >= capacity)
+			return false;
+		std::memcpy(buffer, latest_path_.c_str(), latest_path_.size() + 1);
+		return true;
+	}
+
 	void start()
 	{
 		{
@@ -209,4 +218,12 @@ extern "C" void replay_buffer_detector_start(void)
 extern "C" void replay_buffer_detector_stop(void)
 {
 	detector.stop();
+}
+
+extern "C" bool replay_buffer_detector_copy_latest_path(char *buffer, size_t capacity)
+{
+	if (!buffer || capacity == 0)
+		return false;
+
+	return detector.copy_latest_path(buffer, capacity);
 }
