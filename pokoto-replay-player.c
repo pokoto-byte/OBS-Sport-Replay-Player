@@ -7,6 +7,8 @@ struct replay_player {
 	void *worker;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
+	obs_hotkey_id pause_resume;
+	obs_hotkey_id restart;
 };
 
 static const char *replay_player_get_name(void *type_data)
@@ -31,6 +33,22 @@ static void speed_down_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey
 		replay_frame_worker_change_speed(((struct replay_player *)data)->worker, -10);
 }
 
+static void pause_resume_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		replay_frame_worker_toggle_pause(((struct replay_player *)data)->worker);
+}
+
+static void restart_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		replay_frame_worker_restart(((struct replay_player *)data)->worker);
+}
+
 static void replay_player_update(void *data, obs_data_t *settings)
 {
 	struct replay_player *player = data;
@@ -49,7 +67,12 @@ static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
 							 speed_up_hotkey, player);
 	player->speed_down = obs_hotkey_register_source(source, "PokotoReplayPlayer.SpeedDown", "Speed Down",
 							   speed_down_hotkey, player);
-	if (player->speed_up == OBS_INVALID_HOTKEY_ID || player->speed_down == OBS_INVALID_HOTKEY_ID)
+	player->pause_resume = obs_hotkey_register_source(source, "PokotoReplayPlayer.PauseResume", "Pause/Resume",
+								pause_resume_hotkey, player);
+	player->restart = obs_hotkey_register_source(source, "PokotoReplayPlayer.Restart", "Restart Replay",
+							 restart_hotkey, player);
+	if (player->speed_up == OBS_INVALID_HOTKEY_ID || player->speed_down == OBS_INVALID_HOTKEY_ID ||
+		player->pause_resume == OBS_INVALID_HOTKEY_ID || player->restart == OBS_INVALID_HOTKEY_ID)
 		blog(LOG_WARNING, "[Pokoto Replay Player] Could not register one or more source hotkeys");
 	replay_player_update(player, settings);
 	return player;
@@ -60,6 +83,8 @@ static void replay_player_destroy(void *data)
 	struct replay_player *player = data;
 	obs_hotkey_unregister(player->speed_up);
 	obs_hotkey_unregister(player->speed_down);
+	obs_hotkey_unregister(player->pause_resume);
+	obs_hotkey_unregister(player->restart);
 	replay_frame_worker_destroy(player->worker);
 	bfree(player);
 }

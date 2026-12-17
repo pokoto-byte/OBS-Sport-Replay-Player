@@ -96,6 +96,8 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart };
+
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
 	~FrameWorker()
 	{
@@ -113,46 +115,69 @@ public:
 		{
 			std::lock_guard lock(mutex_);
 			path_ = std::move(next);
+			++file_generation_;
 			++generation_;
 			obs_source_output_video(source_, nullptr);
 		}
 		changed_.notify_one();
 	}
 
-	void enqueue_speed(bool relative, int value)
+	void enqueue(CommandType type, int value = 0)
 	{
 		{
 			std::lock_guard lock(mutex_);
 			if (stopping_)
 				return;
 			if (command_count_ == commands_.size()) {
-				blog(LOG_WARNING, "[Pokoto Replay Player] Speed command queue is full; command rejected");
+				blog(LOG_WARNING, "[Pokoto Replay Player] Command queue is full; command rejected");
 				return;
 			}
-			commands_[(command_head_ + command_count_) % commands_.size()] = {relative, value};
+			commands_[(command_head_ + command_count_) % commands_.size()] = {type, value, file_generation_};
 			++command_count_;
 		}
 		changed_.notify_one();
 	}
 
 private:
-	struct SpeedCommand {
-		bool relative = false;
+	struct Command {
+		CommandType type = CommandType::SetSpeed;
 		int value = 0;
+		uint64_t file_generation = 0;
 	};
 
-	void apply_speed_commands(replaycore::PlaybackController &clock)
+	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
 	{
 		while (command_count_ != 0) {
 			const auto command = commands_[command_head_];
 			command_head_ = (command_head_ + 1) % commands_.size();
 			--command_count_;
-			if (command.relative)
-				clock.changeSpeed(command.value);
-			else
+			switch (command.type) {
+			case CommandType::SetSpeed:
 				clock.setSpeed(command.value);
+				break;
+			case CommandType::ChangeSpeed:
+				clock.changeSpeed(command.value);
+				break;
+			case CommandType::TogglePause:
+				if (playing && command.file_generation == file_generation_)
+					clock.togglePause();
+				break;
+			case CommandType::Restart:
+				if (command.file_generation == file_generation_) {
+					if (path_.empty()) {
+						blog(LOG_WARNING, "[Pokoto Replay Player] Cannot restart without a selected file");
+						break;
+					}
+					speed_ = clock.speed();
+					++generation_;
+					obs_source_output_video(source_, nullptr);
+					return true;
+				}
+				break;
+			}
 		}
 		speed_ = clock.speed();
+		return false;
 	}
 
 	void play(const std::string &path, uint64_t generation)
@@ -178,10 +203,14 @@ private:
 		bool presented = false;
 		for (;;) {
 			{
-				std::lock_guard lock(mutex_);
-				if (stopping_ || generation != generation_)
-					return;
-				apply_speed_commands(clock);
+				std::unique_lock lock(mutex_);
+				for (;;) {
+					if (stopping_ || generation != generation_ || apply_commands(clock, true))
+						return;
+					if (!clock.paused())
+						break;
+					changed_.wait(lock, [&] { return stopping_ || generation != generation_ || command_count_ != 0; });
+				}
 			}
 			const auto result = decoder.readNextFrame();
 			if (result != replaycore::VideoDecoder::ReadResult::Frame) {
@@ -212,13 +241,12 @@ private:
 
 			std::unique_lock lock(mutex_);
 			for (;;) {
-				if (stopping_ || generation != generation_)
+				if (stopping_ || generation != generation_ || apply_commands(clock, true))
 					return;
-				apply_speed_commands(clock);
 				const auto remaining = clock.secondsUntil(*target);
 				if (!remaining) {
-					blog(LOG_ERROR, "[Pokoto Replay Player] Playback clock unexpectedly paused");
-					return;
+					changed_.wait(lock, [&] { return stopping_ || generation != generation_ || command_count_ != 0; });
+					continue;
 				}
 				if (*remaining <= 0)
 					break;
@@ -255,11 +283,12 @@ private:
 					changed_.wait(lock, [&] { return stopping_ || generation_ != handled || command_count_ != 0; });
 					if (stopping_)
 						return;
-					replaycore::PlaybackController clock;
-					clock.setSpeed(speed_);
-					apply_speed_commands(clock);
-					if (generation_ == handled)
+					if (generation_ == handled) {
+						replaycore::PlaybackController clock;
+						clock.setSpeed(speed_);
+						apply_commands(clock, false);
 						continue;
+					}
 					generation = generation_;
 					handled = generation;
 					path = path_;
@@ -284,10 +313,11 @@ private:
 	std::mutex mutex_;
 	std::condition_variable changed_;
 	std::string path_;
-	std::array<SpeedCommand, 128> commands_{};
+	std::array<Command, 128> commands_{};
 	size_t command_head_ = 0;
 	size_t command_count_ = 0;
 	int speed_ = 100;
+	uint64_t file_generation_ = 0;
 	uint64_t generation_ = 0;
 	uint64_t last_output_timestamp_ = 0;
 	bool stopping_ = false;
@@ -317,7 +347,7 @@ extern "C" void replay_frame_worker_update(void *worker, const char *path)
 extern "C" void replay_frame_worker_set_speed(void *worker, int percent)
 {
 	try {
-		static_cast<FrameWorker *>(worker)->enqueue_speed(false, percent);
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::SetSpeed, percent);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
 	}
@@ -326,9 +356,27 @@ extern "C" void replay_frame_worker_set_speed(void *worker, int percent)
 extern "C" void replay_frame_worker_change_speed(void *worker, int delta)
 {
 	try {
-		static_cast<FrameWorker *>(worker)->enqueue_speed(true, delta);
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::ChangeSpeed, delta);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_toggle_pause(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::TogglePause);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue pause command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_restart(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::Restart);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue restart command: %s", error.what());
 	}
 }
 
