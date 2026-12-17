@@ -1,5 +1,6 @@
 #include <obs-module.h>
 #include "replay-frame-worker.h"
+#include "replay-buffer-detector.h"
 
 OBS_DECLARE_MODULE()
 
@@ -99,6 +100,7 @@ static obs_properties_t *replay_player_properties(void *data)
 
 bool obs_module_load(void)
 {
+	replay_buffer_detector_start();
 	struct obs_source_info info = {0};
 	info.id = "pokoto_replay_player";
 	info.type = OBS_SOURCE_TYPE_INPUT;
@@ -110,4 +112,9 @@ bool obs_module_load(void)
 	info.get_properties = replay_player_properties;
 	obs_register_source(&info);
 	return true;
+}
+
+void obs_module_unload(void)
+{
+	replay_buffer_detector_stop();
 }

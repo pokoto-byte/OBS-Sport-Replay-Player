@@ -4,6 +4,8 @@ Add a Pokoto Replay Player source and select a local MP4 file. Assign the source
 
 Commands are processed in order; if the bounded command queue is full, the rejected command is logged. File replacement supersedes queued pause and restart commands for the previous file and starts the replacement playing. Speed commands remain effective across replacements. Restart starts playing, and commands queued after it apply to the restarted replay.
 
+When loaded in OBS, the module listens for the Replay Buffer output's completed-save signal and stores the latest completed MP4 path without starting playback or modifying Replay Buffer settings. Playback still starts only through the source's configured file and existing playback controls.
+
 ## I/O cancellation limitation
 
 ReplayCore's FFmpeg file open and read operations do not have an interrupt callback. A file replacement or source shutdown wakes a worker waiting for a frame, but cannot interrupt an FFmpeg operation already blocked in I/O. Source destruction waits for that operation and the worker to finish.
