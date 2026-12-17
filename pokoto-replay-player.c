@@ -11,6 +11,7 @@ struct replay_player {
 	bool loop_playback;
 	bool clear_at_eof;
 	bool close_when_inactive;
+	int fixed_speed;
 	char *manual_path;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
@@ -22,6 +23,7 @@ static const char *auto_play_latest_key = "auto_play_latest_replay";
 static const char *loop_playback_key = "loop_playback";
 static const char *clear_at_eof_key = "clear_at_eof";
 static const char *close_when_inactive_key = "close_when_inactive";
+static const char *fixed_speed_key = "fixed_speed_percent";
 
 static const char *replay_player_get_name(void *type_data)
 {
@@ -70,11 +72,21 @@ static void replay_player_update(void *data, obs_data_t *settings)
 	player->loop_playback = obs_data_get_bool(settings, loop_playback_key);
 	player->clear_at_eof = obs_data_get_bool(settings, clear_at_eof_key);
 	player->close_when_inactive = obs_data_get_bool(settings, close_when_inactive_key);
+	int fixed_speed = (int)obs_data_get_int(settings, fixed_speed_key);
+	if (fixed_speed < 20)
+		fixed_speed = 20;
+	else if (fixed_speed > 100)
+		fixed_speed = 100;
+	obs_data_set_int(settings, fixed_speed_key, fixed_speed);
+	const bool fixed_speed_changed = player->fixed_speed != fixed_speed;
+	player->fixed_speed = fixed_speed;
 	if (player->auto_play_latest) {
 		if (!obs_data_has_user_value(settings, close_when_inactive_key))
 			player->close_when_inactive = true;
 	}
 	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof);
+	if (fixed_speed_changed)
+		replay_frame_worker_set_speed(player->worker, player->fixed_speed);
 	if (!player->auto_play_latest) {
 		const char *next_path = path ? path : "";
 		const bool path_changed = !player->manual_path || strcmp(player->manual_path, next_path) != 0;
@@ -155,6 +167,7 @@ static obs_properties_t *replay_player_properties(void *data)
 	obs_properties_add_bool(properties, loop_playback_key, "Loop playback");
 	obs_properties_add_bool(properties, clear_at_eof_key, "Clear video when playback ends");
 	obs_properties_add_bool(properties, close_when_inactive_key, "Close media when source becomes inactive");
+	obs_properties_add_int_slider(properties, fixed_speed_key, "Fixed Speed (%)", 20, 100, 5);
 	return properties;
 }
 
@@ -164,6 +177,7 @@ static void replay_player_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, loop_playback_key, false);
 	obs_data_set_default_bool(settings, clear_at_eof_key, true);
 	obs_data_set_default_bool(settings, close_when_inactive_key, false);
+	obs_data_set_default_int(settings, fixed_speed_key, 100);
 }
 
 bool obs_module_load(void)

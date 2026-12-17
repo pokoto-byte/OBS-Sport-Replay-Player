@@ -164,6 +164,7 @@ private:
 			switch (command.type) {
 			case CommandType::SetSpeed:
 				clock.setSpeed(command.value);
+				base_speed_ = clock.speed();
 				break;
 			case CommandType::ChangeSpeed:
 				clock.changeSpeed(command.value);
@@ -178,7 +179,6 @@ private:
 						blog(LOG_WARNING, "[OBS Sport Replay Player] Cannot restart without a selected file");
 						break;
 					}
-					speed_ = clock.speed();
 					++generation_;
 					obs_source_output_video(source_, nullptr);
 					return true;
@@ -186,7 +186,6 @@ private:
 				break;
 			}
 		}
-		speed_ = clock.speed();
 		return false;
 	}
 
@@ -207,7 +206,10 @@ private:
 			return;
 		}
 		replaycore::PlaybackController clock;
-		clock.setSpeed(speed_);
+		{
+			std::lock_guard lock(mutex_);
+			clock.setSpeed(base_speed_);
+		}
 		Scaler scaler(nullptr, sws_freeContext);
 		Image image;
 		bool presented = false;
@@ -305,7 +307,7 @@ private:
 						return;
 					if (generation_ == handled) {
 						replaycore::PlaybackController clock;
-						clock.setSpeed(speed_);
+						clock.setSpeed(base_speed_);
 						apply_commands(clock, false);
 						continue;
 					}
@@ -336,7 +338,7 @@ private:
 	std::array<Command, 128> commands_{};
 	size_t command_head_ = 0;
 	size_t command_count_ = 0;
-	int speed_ = 100;
+	int base_speed_ = 100;
 	uint64_t file_generation_ = 0;
 	uint64_t generation_ = 0;
 	uint64_t last_output_timestamp_ = 0;
