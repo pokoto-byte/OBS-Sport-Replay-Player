@@ -1,4 +1,5 @@
 #include <obs-module.h>
+#include <string.h>
 #include "replay-frame-worker.h"
 #include "replay-buffer-detector.h"
 
@@ -63,6 +64,8 @@ static void restart_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, b
 static void replay_player_update(void *data, obs_data_t *settings)
 {
 	struct replay_player *player = data;
+	const bool was_auto_play_latest = player->auto_play_latest;
+	const char *path = obs_data_get_string(settings, "file");
 	player->auto_play_latest = obs_data_get_bool(settings, auto_play_latest_key);
 	player->loop_playback = obs_data_get_bool(settings, loop_playback_key);
 	player->clear_at_eof = obs_data_get_bool(settings, clear_at_eof_key);
@@ -73,12 +76,15 @@ static void replay_player_update(void *data, obs_data_t *settings)
 	}
 	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof);
 	if (!player->auto_play_latest) {
-		const char *path = obs_data_get_string(settings, "file");
-		char *copy = bstrdup(path ? path : "");
-		bfree(player->manual_path);
-		player->manual_path = copy;
-		replay_frame_worker_update(player->worker, player->manual_path);
-	} else {
+		const char *next_path = path ? path : "";
+		const bool path_changed = !player->manual_path || strcmp(player->manual_path, next_path) != 0;
+		if (path_changed || was_auto_play_latest) {
+			char *copy = bstrdup(next_path);
+			bfree(player->manual_path);
+			player->manual_path = copy;
+			replay_frame_worker_update(player->worker, player->manual_path);
+		}
+	} else if (!was_auto_play_latest) {
 		replay_frame_worker_update(player->worker, "");
 	}
 }
