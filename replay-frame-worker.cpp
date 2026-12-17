@@ -122,6 +122,16 @@ public:
 		changed_.notify_one();
 	}
 
+	void configure(bool loop_playback, bool clear_at_eof)
+	{
+		{
+			std::lock_guard lock(mutex_);
+			loop_playback_ = loop_playback;
+			clear_at_eof_ = clear_at_eof;
+		}
+		changed_.notify_one();
+	}
+
 	void enqueue(CommandType type, int value = 0)
 	{
 		{
@@ -129,7 +139,7 @@ public:
 			if (stopping_)
 				return;
 			if (command_count_ == commands_.size()) {
-				blog(LOG_WARNING, "[Pokoto Replay Player] Command queue is full; command rejected");
+				blog(LOG_WARNING, "[OBS Sport Replay Player] Command queue is full; command rejected");
 				return;
 			}
 			commands_[(command_head_ + command_count_) % commands_.size()] = {type, value, file_generation_};
@@ -165,7 +175,7 @@ private:
 			case CommandType::Restart:
 				if (command.file_generation == file_generation_) {
 					if (path_.empty()) {
-						blog(LOG_WARNING, "[Pokoto Replay Player] Cannot restart without a selected file");
+						blog(LOG_WARNING, "[OBS Sport Replay Player] Cannot restart without a selected file");
 						break;
 					}
 					speed_ = clock.speed();
@@ -186,14 +196,14 @@ private:
 		std::error_code ec;
 		if (!local_path.is_absolute() || local_path.root_name().native().size() != 2 ||
 			!std::filesystem::is_regular_file(local_path, ec)) {
-			blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(),
+			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(),
 				 ec ? ec.message().c_str() : "Select an existing local file");
 			return;
 		}
 
 		replaycore::VideoDecoder decoder;
 		if (!decoder.openFile(path)) {
-			blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
+			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 			return;
 		}
 		replaycore::PlaybackController clock;
@@ -215,14 +225,24 @@ private:
 			const auto result = decoder.readNextFrame();
 			if (result != replaycore::VideoDecoder::ReadResult::Frame) {
 				if (result == replaycore::VideoDecoder::ReadResult::Error)
-					blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
+					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 				else if (!presented)
-					blog(LOG_WARNING, "[Pokoto Replay Player] %s: Video contains no valid frames", path.c_str());
+					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Video contains no valid frames", path.c_str());
+				if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
+					std::lock_guard lock(mutex_);
+					if (stopping_ || generation != generation_)
+						return;
+					if (loop_playback_ && presented) {
+						++generation_;
+					} else if (clear_at_eof_) {
+						obs_source_output_video(source_, nullptr);
+					}
+				}
 				return;
 			}
 			const AVFrame *decoded = decoder.frame();
 			if (!decoded) {
-				blog(LOG_WARNING, "[Pokoto Replay Player] %s: Decoder returned a missing frame", path.c_str());
+				blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Decoder returned a missing frame", path.c_str());
 				return;
 			}
 			if (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))
@@ -230,12 +250,12 @@ private:
 
 			std::string error;
 			if (!convert_frame(decoded, image, scaler, error)) {
-				blog(LOG_WARNING, "[Pokoto Replay Player] %s: %s", path.c_str(), error.c_str());
+			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), error.c_str());
 				return;
 			}
 			const auto target = clock.scheduleFrame(decoder.frameTimestampSeconds());
 			if (!target || !std::isfinite(*target)) {
-				blog(LOG_WARNING, "[Pokoto Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
+			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
 				return;
 			}
 
@@ -253,7 +273,7 @@ private:
 				changed_.wait_for(lock, std::chrono::duration<double>(std::min(*remaining, 1.0)));
 			}
 			if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
-				blog(LOG_ERROR, "[Pokoto Replay Player] Output timestamp overflow");
+			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
 				return;
 			}
 			obs_source_frame frame = {};
@@ -299,13 +319,13 @@ private:
 				try {
 					play(path, generation);
 				} catch (const std::exception &error) {
-					blog(LOG_ERROR, "[Pokoto Replay Player] %s: %s", path.c_str(), error.what());
+					blog(LOG_ERROR, "[OBS Sport Replay Player] %s: %s", path.c_str(), error.what());
 				}
 			}
 		} catch (const std::exception &error) {
-			blog(LOG_ERROR, "[Pokoto Replay Player] Frame worker failed: %s", error.what());
+			blog(LOG_ERROR, "[OBS Sport Replay Player] Frame worker failed: %s", error.what());
 		} catch (...) {
-			blog(LOG_ERROR, "[Pokoto Replay Player] Frame worker failed with an unknown exception");
+			blog(LOG_ERROR, "[OBS Sport Replay Player] Frame worker failed with an unknown exception");
 		}
 	}
 
@@ -321,8 +341,19 @@ private:
 	uint64_t generation_ = 0;
 	uint64_t last_output_timestamp_ = 0;
 	bool stopping_ = false;
+	bool loop_playback_ = false;
+	bool clear_at_eof_ = true;
 	std::thread thread_;
 };
+}
+
+extern "C" void replay_frame_worker_configure(void *worker, bool loop_playback, bool clear_at_eof)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->configure(loop_playback, clear_at_eof);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not configure playback lifecycle: %s", error.what());
+	}
 }
 
 extern "C" void *replay_frame_worker_create(obs_source_t *source)
@@ -330,7 +361,7 @@ extern "C" void *replay_frame_worker_create(obs_source_t *source)
 	try {
 		return new FrameWorker(source);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not start frame worker: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not start frame worker: %s", error.what());
 		return nullptr;
 	}
 }
@@ -340,7 +371,7 @@ extern "C" void replay_frame_worker_update(void *worker, const char *path)
 	try {
 		static_cast<FrameWorker *>(worker)->update(path);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not update file path: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not update file path: %s", error.what());
 	}
 }
 
@@ -349,7 +380,7 @@ extern "C" void replay_frame_worker_set_speed(void *worker, int percent)
 	try {
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::SetSpeed, percent);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue speed command: %s", error.what());
 	}
 }
 
@@ -358,7 +389,7 @@ extern "C" void replay_frame_worker_change_speed(void *worker, int delta)
 	try {
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::ChangeSpeed, delta);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue speed command: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue speed command: %s", error.what());
 	}
 }
 
@@ -367,7 +398,7 @@ extern "C" void replay_frame_worker_toggle_pause(void *worker)
 	try {
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::TogglePause);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue pause command: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue pause command: %s", error.what());
 	}
 }
 
@@ -376,7 +407,7 @@ extern "C" void replay_frame_worker_restart(void *worker)
 	try {
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::Restart);
 	} catch (const std::exception &error) {
-		blog(LOG_ERROR, "[Pokoto Replay Player] Could not queue restart command: %s", error.what());
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue restart command: %s", error.what());
 	}
 }
 

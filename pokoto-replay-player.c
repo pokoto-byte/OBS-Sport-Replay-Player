@@ -7,6 +7,10 @@ OBS_DECLARE_MODULE()
 struct replay_player {
 	void *worker;
 	bool auto_play_latest;
+	bool loop_playback;
+	bool clear_at_eof;
+	bool close_when_inactive;
+	char *manual_path;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
 	obs_hotkey_id pause_resume;
@@ -14,11 +18,14 @@ struct replay_player {
 };
 
 static const char *auto_play_latest_key = "auto_play_latest_replay";
+static const char *loop_playback_key = "loop_playback";
+static const char *clear_at_eof_key = "clear_at_eof";
+static const char *close_when_inactive_key = "close_when_inactive";
 
 static const char *replay_player_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
-	return "Pokoto Replay Player";
+	return "OBS Sport Replay Player";
 }
 
 static void speed_up_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -57,8 +64,23 @@ static void replay_player_update(void *data, obs_data_t *settings)
 {
 	struct replay_player *player = data;
 	player->auto_play_latest = obs_data_get_bool(settings, auto_play_latest_key);
-	replay_frame_worker_update(player->worker,
-					   player->auto_play_latest ? "" : obs_data_get_string(settings, "file"));
+	player->loop_playback = obs_data_get_bool(settings, loop_playback_key);
+	player->clear_at_eof = obs_data_get_bool(settings, clear_at_eof_key);
+	player->close_when_inactive = obs_data_get_bool(settings, close_when_inactive_key);
+	if (player->auto_play_latest) {
+		if (!obs_data_has_user_value(settings, close_when_inactive_key))
+			player->close_when_inactive = true;
+	}
+	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof);
+	if (!player->auto_play_latest) {
+		const char *path = obs_data_get_string(settings, "file");
+		char *copy = bstrdup(path ? path : "");
+		bfree(player->manual_path);
+		player->manual_path = copy;
+		replay_frame_worker_update(player->worker, player->manual_path);
+	} else {
+		replay_frame_worker_update(player->worker, "");
+	}
 }
 
 static void replay_player_activate(void *data)
@@ -66,19 +88,20 @@ static void replay_player_activate(void *data)
 	struct replay_player *player = data;
 	char path[32768] = {0};
 
-	if (!player->auto_play_latest)
-		return;
-
-	if (replay_buffer_detector_copy_latest_path(path, sizeof(path)))
-		replay_frame_worker_update(player->worker, path);
-	else
-		replay_frame_worker_update(player->worker, "");
+	if (player->auto_play_latest) {
+		if (replay_buffer_detector_copy_latest_path(path, sizeof(path)))
+			replay_frame_worker_update(player->worker, path);
+		else
+			replay_frame_worker_update(player->worker, "");
+	} else {
+		replay_frame_worker_update(player->worker, player->manual_path ? player->manual_path : "");
+	}
 }
 
 static void replay_player_deactivate(void *data)
 {
 	struct replay_player *player = data;
-	if (player->auto_play_latest)
+	if (player->auto_play_latest || player->close_when_inactive)
 		replay_frame_worker_update(player->worker, "");
 }
 
@@ -100,7 +123,7 @@ static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
 							 restart_hotkey, player);
 	if (player->speed_up == OBS_INVALID_HOTKEY_ID || player->speed_down == OBS_INVALID_HOTKEY_ID ||
 		player->pause_resume == OBS_INVALID_HOTKEY_ID || player->restart == OBS_INVALID_HOTKEY_ID)
-		blog(LOG_WARNING, "[Pokoto Replay Player] Could not register one or more source hotkeys");
+		blog(LOG_WARNING, "[OBS Sport Replay Player] Could not register one or more source hotkeys");
 	replay_player_update(player, settings);
 	return player;
 }
@@ -113,6 +136,7 @@ static void replay_player_destroy(void *data)
 	obs_hotkey_unregister(player->pause_resume);
 	obs_hotkey_unregister(player->restart);
 	replay_frame_worker_destroy(player->worker);
+	bfree(player->manual_path);
 	bfree(player);
 }
 
@@ -122,19 +146,25 @@ static obs_properties_t *replay_player_properties(void *data)
 	obs_properties_t *properties = obs_properties_create();
 	obs_properties_add_path(properties, "file", "MP4 file", OBS_PATH_FILE, "MP4 files (*.mp4);;All files (*.*)", NULL);
 	obs_properties_add_bool(properties, auto_play_latest_key, "Auto-play latest replay");
+	obs_properties_add_bool(properties, loop_playback_key, "Loop playback");
+	obs_properties_add_bool(properties, clear_at_eof_key, "Clear video when playback ends");
+	obs_properties_add_bool(properties, close_when_inactive_key, "Close media when source becomes inactive");
 	return properties;
 }
 
 static void replay_player_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, auto_play_latest_key, false);
+	obs_data_set_default_bool(settings, loop_playback_key, false);
+	obs_data_set_default_bool(settings, clear_at_eof_key, true);
+	obs_data_set_default_bool(settings, close_when_inactive_key, false);
 }
 
 bool obs_module_load(void)
 {
 	replay_buffer_detector_start();
 	struct obs_source_info info = {0};
-	info.id = "pokoto_replay_player";
+	info.id = "obs_sport_replay_player";
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_ASYNC_VIDEO;
 	info.get_name = replay_player_get_name;

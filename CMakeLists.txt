@@ -53,7 +53,7 @@ target_link_libraries(ReplayCoreOBS PRIVATE
   "${OBS_DEPENDENCIES_DIR}/lib/avutil.lib")
 
 add_library(pokoto-replay-player MODULE pokoto-replay-player.c replay-frame-worker.cpp replay-buffer-detector.cpp)
-set_target_properties(pokoto-replay-player PROPERTIES PREFIX "")
+set_target_properties(pokoto-replay-player PROPERTIES PREFIX "" OUTPUT_NAME "obs-sport-replay-player")
 target_include_directories(pokoto-replay-player PRIVATE
   "${OBS_SOURCE_DIR}/libobs"
   "${OBS_SOURCE_DIR}/deps/w32-pthreads"
