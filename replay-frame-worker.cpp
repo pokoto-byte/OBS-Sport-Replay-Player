@@ -35,6 +35,17 @@ struct Image {
 	int stride = 0;
 };
 
+bool dynamic_events_equal(const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &left,
+				  const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &right)
+{
+	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
+		if (left[i].enabled != right[i].enabled || left[i].time_seconds != right[i].time_seconds ||
+			left[i].speed_percent != right[i].speed_percent)
+			return false;
+	}
+	return true;
+}
+
 int color_space(const AVFrame &frame)
 {
 	switch (frame.colorspace) {
@@ -96,7 +107,7 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
-	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart };
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart, ConfigureDynamic };
 
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
 	~FrameWorker()
@@ -122,12 +133,57 @@ public:
 		changed_.notify_one();
 	}
 
-	void configure(bool loop_playback, bool clear_at_eof)
+	bool copy_loaded_path(char *buffer, size_t buffer_size) const
+	{
+		if (!buffer || buffer_size == 0)
+			return false;
+		std::lock_guard lock(mutex_);
+		if (loaded_path_.empty() || loaded_path_.size() + 1 > buffer_size) {
+			buffer[0] = '\0';
+			return false;
+		}
+		std::copy(loaded_path_.begin(), loaded_path_.end(), buffer);
+		buffer[loaded_path_.size()] = '\0';
+		return true;
+	}
+
+	void configure(bool loop_playback, bool clear_at_eof, bool dynamic_speed_enabled,
+			const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &events)
 	{
 		{
 			std::lock_guard lock(mutex_);
 			loop_playback_ = loop_playback;
 			clear_at_eof_ = clear_at_eof;
+			const bool changed = dynamic_speed_enabled_ != dynamic_speed_enabled || !dynamic_events_equal(dynamic_events_, events);
+			if (changed) {
+				size_t pending_index = command_count_;
+				for (size_t i = 0; i < command_count_; ++i) {
+					const size_t index = (command_head_ + i) % commands_.size();
+					if (commands_[index].type == CommandType::ConfigureDynamic) {
+						pending_index = index;
+						break;
+					}
+				}
+				bool accepted = false;
+				if (pending_index != command_count_) {
+					commands_[pending_index].dynamic_speed_enabled = dynamic_speed_enabled;
+					commands_[pending_index].dynamic_events = events;
+					accepted = true;
+				} else if (command_count_ == commands_.size()) {
+					blog(LOG_WARNING, "[OBS Sport Replay Player] Command queue is full; dynamic speed configuration rejected");
+				} else {
+					Command &command = commands_[(command_head_ + command_count_) % commands_.size()];
+					command = {CommandType::ConfigureDynamic, 0, file_generation_};
+					command.dynamic_speed_enabled = dynamic_speed_enabled;
+					command.dynamic_events = events;
+					++command_count_;
+					accepted = true;
+				}
+				if (accepted) {
+					dynamic_speed_enabled_ = dynamic_speed_enabled;
+					dynamic_events_ = events;
+				}
+			}
 		}
 		changed_.notify_one();
 	}
@@ -153,7 +209,78 @@ private:
 		CommandType type = CommandType::SetSpeed;
 		int value = 0;
 		uint64_t file_generation = 0;
+		bool dynamic_speed_enabled = false;
+		std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> dynamic_events{};
 	};
+
+	struct ScheduledEvent {
+		int time_seconds = 0;
+		int speed_percent = 100;
+	};
+
+	static int clamp_speed(int speed) { return std::clamp(speed, 20, 100); }
+
+	static int clamp_event_time(int time_seconds) { return std::clamp(time_seconds, 0, 3600); }
+
+	void build_schedule(bool enabled,
+			   const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &events)
+	{
+		scheduled_count_ = 0;
+		if (!enabled)
+			return;
+		for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
+			if (!events[i].enabled)
+				continue;
+			scheduled_events_[scheduled_count_++] = {
+				clamp_event_time(events[i].time_seconds), clamp_speed(events[i].speed_percent)};
+		}
+		std::stable_sort(scheduled_events_.begin(), scheduled_events_.begin() + scheduled_count_,
+					 [](const ScheduledEvent &left, const ScheduledEvent &right) {
+						 return left.time_seconds < right.time_seconds;
+					 });
+	}
+
+	void apply_due_events(replaycore::PlaybackController &clock, double position)
+	{
+		while (next_event_index_ < scheduled_count_ && scheduled_events_[next_event_index_].time_seconds <= position) {
+			clock.setSpeed(scheduled_events_[next_event_index_].speed_percent);
+			dynamic_event_applied_ = true;
+			++next_event_index_;
+		}
+	}
+
+	void initialize_schedule(replaycore::PlaybackController &clock)
+	{
+		active_dynamic_enabled_ = dynamic_speed_enabled_;
+		active_dynamic_events_ = dynamic_events_;
+		build_schedule(active_dynamic_enabled_, active_dynamic_events_);
+		next_event_index_ = 0;
+		dynamic_event_applied_ = false;
+		if (active_dynamic_enabled_ && scheduled_count_ != 0)
+			apply_due_events(clock, 0.0);
+		if (!dynamic_event_applied_)
+			clock.setSpeed(base_speed_);
+		schedule_initialized_ = true;
+	}
+
+	void apply_dynamic_configuration(replaycore::PlaybackController &clock, bool enabled,
+					const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &events,
+					bool playing)
+	{
+		if (playing && schedule_initialized_ && active_dynamic_enabled_ == enabled &&
+			dynamic_events_equal(active_dynamic_events_, events))
+			return;
+		active_dynamic_enabled_ = enabled;
+		active_dynamic_events_ = events;
+		build_schedule(active_dynamic_enabled_, active_dynamic_events_);
+		next_event_index_ = 0;
+		dynamic_event_applied_ = false;
+		if (playing && active_dynamic_enabled_ && scheduled_count_ != 0)
+			apply_due_events(clock, clock.position());
+		if (!dynamic_event_applied_)
+			clock.setSpeed(base_speed_);
+		schedule_initialized_ = playing;
+	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
 	{
@@ -163,8 +290,9 @@ private:
 			--command_count_;
 			switch (command.type) {
 			case CommandType::SetSpeed:
-				clock.setSpeed(command.value);
-				base_speed_ = clock.speed();
+				base_speed_ = clamp_speed(command.value);
+				if (!active_dynamic_enabled_ || !schedule_initialized_ || !dynamic_event_applied_ || scheduled_count_ == 0)
+					clock.setSpeed(base_speed_);
 				break;
 			case CommandType::ChangeSpeed:
 				clock.changeSpeed(command.value);
@@ -183,6 +311,9 @@ private:
 					obs_source_output_video(source_, nullptr);
 					return true;
 				}
+				break;
+			case CommandType::ConfigureDynamic:
+				apply_dynamic_configuration(clock, command.dynamic_speed_enabled, command.dynamic_events, playing);
 				break;
 			}
 		}
@@ -205,10 +336,15 @@ private:
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 			return;
 		}
+		{
+			std::lock_guard lock(mutex_);
+			loaded_path_ = path;
+		}
 		replaycore::PlaybackController clock;
 		{
 			std::lock_guard lock(mutex_);
 			clock.setSpeed(base_speed_);
+			initialize_schedule(clock);
 		}
 		Scaler scaler(nullptr, sws_freeContext);
 		Image image;
@@ -274,6 +410,7 @@ private:
 					break;
 				changed_.wait_for(lock, std::chrono::duration<double>(std::min(*remaining, 1.0)));
 			}
+			apply_due_events(clock, *target);
 			if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
 			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
 				return;
@@ -332,13 +469,23 @@ private:
 	}
 
 	obs_source_t *source_;
-	std::mutex mutex_;
+	mutable std::mutex mutex_;
 	std::condition_variable changed_;
 	std::string path_;
+	std::string loaded_path_;
 	std::array<Command, 128> commands_{};
 	size_t command_head_ = 0;
 	size_t command_count_ = 0;
 	int base_speed_ = 100;
+	bool dynamic_speed_enabled_ = false;
+	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> dynamic_events_{};
+	bool active_dynamic_enabled_ = false;
+	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> active_dynamic_events_{};
+	std::array<ScheduledEvent, REPLAY_FRAME_WORKER_EVENT_COUNT> scheduled_events_{};
+	size_t scheduled_count_ = 0;
+	size_t next_event_index_ = 0;
+	bool dynamic_event_applied_ = false;
+	bool schedule_initialized_ = false;
 	uint64_t file_generation_ = 0;
 	uint64_t generation_ = 0;
 	uint64_t last_output_timestamp_ = 0;
@@ -349,12 +496,28 @@ private:
 };
 }
 
-extern "C" void replay_frame_worker_configure(void *worker, bool loop_playback, bool clear_at_eof)
+extern "C" void replay_frame_worker_configure(
+	void *worker, bool loop_playback, bool clear_at_eof, bool dynamic_speed_enabled,
+	const replay_frame_worker_event events[REPLAY_FRAME_WORKER_EVENT_COUNT])
 {
 	try {
-		static_cast<FrameWorker *>(worker)->configure(loop_playback, clear_at_eof);
+		std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> event_copy{};
+		std::copy(events, events + REPLAY_FRAME_WORKER_EVENT_COUNT, event_copy.begin());
+		static_cast<FrameWorker *>(worker)->configure(loop_playback, clear_at_eof, dynamic_speed_enabled, event_copy);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not configure playback lifecycle: %s", error.what());
+	}
+}
+
+extern "C" bool replay_frame_worker_copy_loaded_path(void *worker, char *buffer, size_t buffer_size)
+{
+	try {
+		return static_cast<FrameWorker *>(worker)->copy_loaded_path(buffer, buffer_size);
+	} catch (const std::exception &error) {
+		if (buffer && buffer_size != 0)
+			buffer[0] = '\0';
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not read loaded file path: %s", error.what());
+		return false;
 	}
 }
 

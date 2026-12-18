@@ -1,4 +1,5 @@
 #include <obs-module.h>
+#include <stdio.h>
 #include <string.h>
 #include "replay-frame-worker.h"
 #include "replay-buffer-detector.h"
@@ -12,6 +13,8 @@ struct replay_player {
 	bool clear_at_eof;
 	bool close_when_inactive;
 	int fixed_speed;
+	bool dynamic_speed_enabled;
+	struct replay_frame_worker_event dynamic_events[REPLAY_FRAME_WORKER_EVENT_COUNT];
 	char *manual_path;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
@@ -24,6 +27,14 @@ static const char *loop_playback_key = "loop_playback";
 static const char *clear_at_eof_key = "clear_at_eof";
 static const char *close_when_inactive_key = "close_when_inactive";
 static const char *fixed_speed_key = "fixed_speed_percent";
+static const char *loaded_replay_key = "currently_loaded_replay";
+static const char *dynamic_speed_enabled_key = "dynamic_speed_enabled";
+static const char *dynamic_event_enabled_keys[REPLAY_FRAME_WORKER_EVENT_COUNT] = {
+	"dynamic_event_1_enabled", "dynamic_event_2_enabled", "dynamic_event_3_enabled"};
+static const char *dynamic_event_time_keys[REPLAY_FRAME_WORKER_EVENT_COUNT] = {
+	"dynamic_event_1_time_seconds", "dynamic_event_2_time_seconds", "dynamic_event_3_time_seconds"};
+static const char *dynamic_event_speed_keys[REPLAY_FRAME_WORKER_EVENT_COUNT] = {
+	"dynamic_event_1_speed_percent", "dynamic_event_2_speed_percent", "dynamic_event_3_speed_percent"};
 
 static const char *replay_player_get_name(void *type_data)
 {
@@ -80,11 +91,28 @@ static void replay_player_update(void *data, obs_data_t *settings)
 	obs_data_set_int(settings, fixed_speed_key, fixed_speed);
 	const bool fixed_speed_changed = player->fixed_speed != fixed_speed;
 	player->fixed_speed = fixed_speed;
+	player->dynamic_speed_enabled = obs_data_get_bool(settings, dynamic_speed_enabled_key);
+	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
+		player->dynamic_events[i].enabled = obs_data_get_bool(settings, dynamic_event_enabled_keys[i]);
+		player->dynamic_events[i].time_seconds = (int)obs_data_get_int(settings, dynamic_event_time_keys[i]);
+		if (player->dynamic_events[i].time_seconds < 0)
+			player->dynamic_events[i].time_seconds = 0;
+		else if (player->dynamic_events[i].time_seconds > 3600)
+			player->dynamic_events[i].time_seconds = 3600;
+		obs_data_set_int(settings, dynamic_event_time_keys[i], player->dynamic_events[i].time_seconds);
+		player->dynamic_events[i].speed_percent = (int)obs_data_get_int(settings, dynamic_event_speed_keys[i]);
+		if (player->dynamic_events[i].speed_percent < 20)
+			player->dynamic_events[i].speed_percent = 20;
+		else if (player->dynamic_events[i].speed_percent > 100)
+			player->dynamic_events[i].speed_percent = 100;
+		obs_data_set_int(settings, dynamic_event_speed_keys[i], player->dynamic_events[i].speed_percent);
+	}
 	if (player->auto_play_latest) {
 		if (!obs_data_has_user_value(settings, close_when_inactive_key))
 			player->close_when_inactive = true;
 	}
-	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof);
+	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof,
+						  player->dynamic_speed_enabled, player->dynamic_events);
 	if (fixed_speed_changed)
 		replay_frame_worker_set_speed(player->worker, player->fixed_speed);
 	if (!player->auto_play_latest) {
@@ -160,14 +188,35 @@ static void replay_player_destroy(void *data)
 
 static obs_properties_t *replay_player_properties(void *data)
 {
-	UNUSED_PARAMETER(data);
 	obs_properties_t *properties = obs_properties_create();
 	obs_properties_add_path(properties, "file", "MP4 file", OBS_PATH_FILE, "MP4 files (*.mp4);;All files (*.*)", NULL);
+	char loaded_path[32768];
+	const char *loaded_description = "No media loaded";
+	if (data && replay_frame_worker_copy_loaded_path(((struct replay_player *)data)->worker, loaded_path,
+									 sizeof(loaded_path)))
+		loaded_description = loaded_path;
+	obs_property_t *loaded_replay =
+		obs_properties_add_text(properties, loaded_replay_key, "Currently loaded replay", OBS_TEXT_INFO);
+	obs_property_set_long_description(loaded_replay, loaded_description);
+	obs_property_text_set_info_word_wrap(loaded_replay, true);
 	obs_properties_add_bool(properties, auto_play_latest_key, "Auto-play latest replay");
 	obs_properties_add_bool(properties, loop_playback_key, "Loop playback");
 	obs_properties_add_bool(properties, clear_at_eof_key, "Clear video when playback ends");
 	obs_properties_add_bool(properties, close_when_inactive_key, "Close media when source becomes inactive");
 	obs_properties_add_int_slider(properties, fixed_speed_key, "Fixed Speed (%)", 20, 100, 5);
+	obs_properties_t *dynamic_properties = obs_properties_create();
+	obs_properties_add_bool(dynamic_properties, dynamic_speed_enabled_key, "Enable Dynamic Speed");
+	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
+		char label[32];
+		snprintf(label, sizeof(label), "Event %zu Enabled", i + 1);
+		obs_properties_add_bool(dynamic_properties, dynamic_event_enabled_keys[i], label);
+		snprintf(label, sizeof(label), "Event %zu Time (seconds)", i + 1);
+		obs_properties_add_int(dynamic_properties, dynamic_event_time_keys[i], label, 0, 3600, 1);
+		snprintf(label, sizeof(label), "Event %zu Speed (%%)", i + 1);
+		obs_properties_add_int_slider(dynamic_properties, dynamic_event_speed_keys[i], label, 20, 100, 5);
+	}
+	obs_properties_add_group(properties, "dynamic_speed_section", "Dynamic Speed", OBS_GROUP_NORMAL,
+					 dynamic_properties);
 	return properties;
 }
 
@@ -178,6 +227,16 @@ static void replay_player_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, clear_at_eof_key, true);
 	obs_data_set_default_bool(settings, close_when_inactive_key, false);
 	obs_data_set_default_int(settings, fixed_speed_key, 100);
+	obs_data_set_default_bool(settings, dynamic_speed_enabled_key, false);
+	obs_data_set_default_bool(settings, dynamic_event_enabled_keys[0], true);
+	obs_data_set_default_int(settings, dynamic_event_time_keys[0], 0);
+	obs_data_set_default_int(settings, dynamic_event_speed_keys[0], 100);
+	obs_data_set_default_bool(settings, dynamic_event_enabled_keys[1], true);
+	obs_data_set_default_int(settings, dynamic_event_time_keys[1], 2);
+	obs_data_set_default_int(settings, dynamic_event_speed_keys[1], 70);
+	obs_data_set_default_bool(settings, dynamic_event_enabled_keys[2], true);
+	obs_data_set_default_int(settings, dynamic_event_time_keys[2], 8);
+	obs_data_set_default_int(settings, dynamic_event_speed_keys[2], 100);
 }
 
 bool obs_module_load(void)
