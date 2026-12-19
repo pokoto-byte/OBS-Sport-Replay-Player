@@ -151,7 +151,7 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
-	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart, ClearHistory, ConfigureDynamic,
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, NextFrame, Restart, ClearHistory, ConfigureDynamic,
 					 ConfigureHistory };
 
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
@@ -463,6 +463,7 @@ private:
 		decoder_frontier_id_.reset();
 		decoder_frontier_pts_.reset();
 		next_frame_sequence_ = 1;
+		pending_next_frames_ = 0;
 	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
@@ -488,6 +489,10 @@ private:
 			case CommandType::TogglePause:
 				if (playing && command.file_generation == file_generation_)
 					clock.togglePause();
+				break;
+			case CommandType::NextFrame:
+				if (playing && command.file_generation == file_generation_)
+					++pending_next_frames_;
 				break;
 			case CommandType::Restart:
 				if (command.file_generation == file_generation_) {
@@ -555,15 +560,23 @@ private:
 		Image image;
 		bool presented = false;
 		for (;;) {
+			bool stepping_frame = false;
 			{
 				std::unique_lock lock(mutex_);
 				for (;;) {
 					if (stopping_ || generation != generation_ || apply_commands(clock, true))
 						return;
+					if (pending_next_frames_ != 0) {
+						--pending_next_frames_;
+						clock.pause();
+						stepping_frame = true;
+						break;
+					}
 					if (!clock.paused())
 						break;
 					changed_.wait(lock, [&] {
-						return stopping_ || generation != generation_ || command_count_ != 0 || clear_history_pending_;
+						return stopping_ || generation != generation_ || command_count_ != 0 ||
+							clear_history_pending_ || pending_next_frames_ != 0;
 					});
 				}
 			}
@@ -576,6 +589,8 @@ private:
 				if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
 					std::lock_guard lock(mutex_);
 					if (stopping_ || generation != generation_)
+						return;
+					if (stepping_frame)
 						return;
 					if (loop_playback_ && presented) {
 						++generation_;
@@ -617,9 +632,18 @@ private:
 			for (;;) {
 				if (stopping_ || generation != generation_ || apply_commands(clock, true))
 					return;
+				if (!stepping_frame && pending_next_frames_ != 0) {
+					--pending_next_frames_;
+					clock.pause();
+					stepping_frame = true;
+				}
+				if (stepping_frame)
+					break;
 				const auto remaining = clock.secondsUntil(*target);
 				if (!remaining) {
-					changed_.wait(lock, [&] { return stopping_ || generation != generation_ || command_count_ != 0; });
+					changed_.wait(lock, [&] {
+						return stopping_ || generation != generation_ || command_count_ != 0 || pending_next_frames_ != 0;
+					});
 					continue;
 				}
 				if (*remaining <= 0)
@@ -642,6 +666,11 @@ private:
 			obs_source_output_video(source_, &frame);
 			last_output_timestamp_ = frame.timestamp;
 			clock.framePresented(frame_duration);
+			if (stepping_frame &&
+				!clock.rebaseToPresentedFrame(*frame_pts, frame_duration, replaycore::PlaybackController::Clock::now())) {
+				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not rebase clock after next-frame step");
+				return;
+			}
 			try {
 				const bool retained = retain_presented_frame(image, *frame_pts, frame_duration, frame_sequence_id);
 				record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, retained);
@@ -719,6 +748,7 @@ private:
 	// the newest retained entry during forward playback, and logical positions are PTS.
 	// IDs are stable across front eviction; no pointer or iterator is retained.
 	uint64_t next_frame_sequence_ = 1;
+	size_t pending_next_frames_ = 0;
 	std::optional<uint64_t> displayed_frame_id_;
 	std::optional<uint64_t> navigation_cursor_id_;
 	std::optional<uint64_t> newest_retained_frame_id_;
@@ -823,6 +853,15 @@ extern "C" void replay_frame_worker_toggle_pause(void *worker)
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::TogglePause);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue pause command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_next_frame(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::NextFrame);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue next-frame command: %s", error.what());
 	}
 }
 
