@@ -49,9 +49,16 @@ struct StoredFrame {
 	std::optional<double> duration;
 };
 
+struct PendingDecodedFrame {
+	uint64_t sequence_id = 0;
+	double pts = 0;
+	std::optional<double> duration;
+};
+
 constexpr int MinimumHistoryMemoryMb = 32;
 constexpr int MaximumHistoryMemoryMb = 512;
 constexpr int DefaultHistoryMemoryMb = 256;
+constexpr double InstantJumpSeconds = 2.0;
 // Conservative charge for the deque node and amortized container bookkeeping.
 // The C++ allocator's private heap overhead is implementation-dependent and is
 // not directly measurable through std::deque.
@@ -151,8 +158,22 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
-	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, NextFrame, PreviousFrame, Restart, ClearHistory, ConfigureDynamic,
-					 ConfigureHistory };
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, NextFrame, PreviousFrame, JumpBack2s, Restart, ClearHistory,
+						 ConfigureDynamic, ConfigureHistory };
+
+	enum class CachedJumpLookupStatus { Found, NotCovered, NoUsableHistory, InvalidPosition };
+
+	struct CachedJumpLookupResult {
+		CachedJumpLookupStatus status = CachedJumpLookupStatus::InvalidPosition;
+		std::optional<double> target_pts;
+		std::optional<uint64_t> frame_id;
+		std::optional<double> frame_pts;
+		std::optional<double> frame_duration;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t stride = 0;
+		video_format format = VIDEO_FORMAT_RGBA;
+	};
 
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
 	~FrameWorker()
@@ -504,6 +525,193 @@ private:
 		return &history_[*index + 1];
 	}
 
+	std::optional<double> calculate_jump_target_pts(double seconds) const noexcept
+	{
+		if (!displayed_pts_ || !first_media_pts_ || !std::isfinite(*displayed_pts_) ||
+			!std::isfinite(*first_media_pts_) || !std::isfinite(seconds) || seconds < 0)
+			return std::nullopt;
+		const double target = std::max(*first_media_pts_, *displayed_pts_ - seconds);
+		if (!std::isfinite(target))
+			return std::nullopt;
+		return target;
+	}
+
+	CachedJumpLookupResult lookup_cached_jump_target(double seconds) const noexcept
+	{
+		CachedJumpLookupResult result;
+		result.target_pts = calculate_jump_target_pts(seconds);
+		if (!result.target_pts)
+			return result;
+		if (!frame_history_enabled_active_ || !history_collection_active_ || history_.empty()) {
+			result.status = CachedJumpLookupStatus::NoUsableHistory;
+			return result;
+		}
+
+		const StoredFrame &oldest = history_.front();
+		const StoredFrame &newest = history_.back();
+		if (!std::isfinite(oldest.pts) || !std::isfinite(newest.pts) ||
+			*result.target_pts < oldest.pts || *result.target_pts > newest.pts) {
+			result.status = CachedJumpLookupStatus::NotCovered;
+			return result;
+		}
+
+		const StoredFrame *selected = nullptr;
+		for (const StoredFrame &frame : history_) {
+			if (!std::isfinite(frame.pts) || frame.pts > *result.target_pts)
+				continue;
+			if (!selected || frame.pts > selected->pts ||
+				(frame.pts == selected->pts && frame.sequence_id > selected->sequence_id))
+				selected = &frame;
+		}
+		if (!selected) {
+			result.status = CachedJumpLookupStatus::NotCovered;
+			return result;
+		}
+
+		result.status = CachedJumpLookupStatus::Found;
+		result.frame_id = selected->sequence_id;
+		result.frame_pts = selected->pts;
+		result.frame_duration = selected->duration;
+		result.width = selected->width;
+		result.height = selected->height;
+		result.stride = selected->stride;
+		result.format = selected->format;
+		return result;
+	}
+
+	CachedJumpLookupStatus execute_cached_jump(replaycore::PlaybackController &clock, uint64_t generation) noexcept
+	{
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_)
+				return CachedJumpLookupStatus::InvalidPosition;
+		}
+
+		const auto lookup = lookup_cached_jump_target(InstantJumpSeconds);
+		if (lookup.status != CachedJumpLookupStatus::Found || !lookup.frame_id)
+			return lookup.status;
+
+		StoredFrame *target = find_history_frame(*lookup.frame_id);
+		if (!target || !std::isfinite(target->pts))
+			return CachedJumpLookupStatus::InvalidPosition;
+
+		clock.pause();
+		if (active_dynamic_enabled_ && first_media_pts_ && std::isfinite(*first_media_pts_))
+			reconcile_dynamic_schedule(clock, std::max(0.0, target->pts - *first_media_pts_));
+		if (!output_cached_frame(clock, *target, std::nullopt, true))
+			return CachedJumpLookupStatus::InvalidPosition;
+		clock.resume();
+		return CachedJumpLookupStatus::Found;
+	}
+
+	CachedJumpLookupStatus execute_decoder_jump(replaycore::VideoDecoder &decoder,
+				replaycore::PlaybackController &clock, Scaler &scaler, Image &image,
+				std::optional<PendingDecodedFrame> &pending_decoded_frame, bool &presented,
+				uint64_t generation, double target_pts)
+	{
+		if (!std::isfinite(target_pts) || !first_media_pts_ || !std::isfinite(*first_media_pts_) ||
+			target_pts < *first_media_pts_)
+			return CachedJumpLookupStatus::InvalidPosition;
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_)
+				return CachedJumpLookupStatus::InvalidPosition;
+		}
+
+		clock.pause();
+		if (!decoder.seekToFrame(target_pts, *first_media_pts_)) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not seek to instant-jump target: %s",
+				decoder.lastError().c_str());
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_)
+				return CachedJumpLookupStatus::InvalidPosition;
+		}
+
+		const AVFrame *decoded = decoder.frame();
+		if (!decoded || (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Instant-jump seek returned no usable frame");
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		std::string error;
+		if (!convert_frame(decoded, image, scaler, error)) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not convert instant-jump frame: %s", error.c_str());
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		const auto frame_pts = decoder.frameTimestampSeconds();
+		if (!frame_pts || !std::isfinite(*frame_pts)) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Instant-jump frame has no valid timestamp");
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		const auto frame_duration = decoder.frameDurationSeconds();
+		if (frame_duration && (!std::isfinite(*frame_duration) || *frame_duration < 0)) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Instant-jump frame has an invalid duration");
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+
+		clear_history();
+		displayed_pts_.reset();
+		displayed_duration_.reset();
+		logical_video_position_pts_.reset();
+		decoder_frontier_id_.reset();
+		decoder_frontier_pts_.reset();
+		pending_navigation_command_.reset();
+		pending_decoded_frame.reset();
+
+		const uint64_t frame_sequence_id = next_frame_sequence_++;
+		decoder_frontier_id_ = frame_sequence_id;
+		decoder_frontier_pts_ = *frame_pts;
+		if (active_dynamic_enabled_)
+			reconcile_dynamic_schedule(clock, std::max(0.0, *frame_pts - *first_media_pts_));
+		if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
+			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		obs_source_frame frame = {};
+		frame.data[0] = image.pixels.data();
+		frame.linesize[0] = static_cast<uint32_t>(image.stride);
+		frame.width = static_cast<uint32_t>(image.width);
+		frame.height = static_cast<uint32_t>(image.height);
+		frame.timestamp = std::max(os_gettime_ns(), last_output_timestamp_ + 1);
+		frame.format = VIDEO_FORMAT_RGBA;
+		frame.full_range = true;
+		obs_source_output_video(source_, &frame);
+		last_output_timestamp_ = frame.timestamp;
+		clock.framePresented(frame_duration);
+		if (!clock.rebaseToPresentedFrame(*frame_pts, frame_duration,
+				replaycore::PlaybackController::Clock::now())) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not rebase clock after instant-jump seek");
+			return CachedJumpLookupStatus::InvalidPosition;
+		}
+		try {
+			const bool retained = retain_presented_frame(image, *frame_pts, frame_duration, frame_sequence_id);
+			record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, retained);
+		} catch (const std::bad_alloc &) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain instant-jump frame for history");
+			record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, false);
+		}
+		presented = true;
+		clock.resume();
+		return CachedJumpLookupStatus::Found;
+	}
+
+	CachedJumpLookupStatus execute_instant_jump(replaycore::VideoDecoder &decoder,
+				replaycore::PlaybackController &clock, Scaler &scaler, Image &image,
+				std::optional<PendingDecodedFrame> &pending_decoded_frame, bool &presented,
+				uint64_t generation)
+	{
+		const auto lookup = lookup_cached_jump_target(InstantJumpSeconds);
+		if (lookup.status == CachedJumpLookupStatus::Found)
+			return execute_cached_jump(clock, generation);
+		if ((lookup.status != CachedJumpLookupStatus::NotCovered &&
+			lookup.status != CachedJumpLookupStatus::NoUsableHistory) || !lookup.target_pts)
+			return lookup.status;
+		return execute_decoder_jump(decoder, clock, scaler, image, pending_decoded_frame, presented,
+			generation, *lookup.target_pts);
+	}
+
 	bool output_cached_frame(replaycore::PlaybackController &clock, StoredFrame &stored,
 						std::optional<double> target, bool rebase_after) noexcept
 	{
@@ -547,6 +755,7 @@ private:
 		first_media_pts_.reset();
 		next_frame_sequence_ = 1;
 		pending_navigation_command_.reset();
+		pending_instant_jump_ = false;
 	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
@@ -582,6 +791,10 @@ private:
 			case CommandType::PreviousFrame:
 				if (playing && command.file_generation == file_generation_)
 					pending_navigation_command_ = CommandType::PreviousFrame;
+				return false;
+			case CommandType::JumpBack2s:
+				if (playing && command.file_generation == file_generation_)
+					pending_instant_jump_ = true;
 				return false;
 			case CommandType::Restart:
 				if (command.file_generation == file_generation_) {
@@ -648,15 +861,11 @@ private:
 		Scaler scaler(nullptr, sws_freeContext);
 		Image image;
 		bool presented = false;
-		struct PendingDecodedFrame {
-			uint64_t sequence_id;
-			double pts;
-			std::optional<double> duration;
-		};
 		std::optional<PendingDecodedFrame> pending_decoded_frame;
 		for (;;) {
 			bool stepping_frame = false;
 			bool previous_frame_requested = false;
+			bool instant_jump_requested = false;
 			bool use_cached_frame = false;
 			bool use_pending_decoded_frame = false;
 			std::optional<uint64_t> cached_frame_id;
@@ -665,6 +874,11 @@ private:
 				for (;;) {
 					if (stopping_ || generation != generation_ || apply_commands(clock, true))
 						return;
+					if (pending_instant_jump_) {
+						pending_instant_jump_ = false;
+						instant_jump_requested = true;
+						break;
+					}
 					if (pending_navigation_command_) {
 						const auto command = *pending_navigation_command_;
 						pending_navigation_command_.reset();
@@ -695,6 +909,15 @@ private:
 							pending_navigation_command_.has_value();
 					});
 				}
+			}
+			if (instant_jump_requested) {
+				const auto lookup = lookup_cached_jump_target(InstantJumpSeconds);
+				if (lookup.status == CachedJumpLookupStatus::InvalidPosition || !lookup.target_pts)
+					continue;
+				if (execute_instant_jump(decoder, clock, scaler, image, pending_decoded_frame, presented,
+						generation) != CachedJumpLookupStatus::Found)
+					return;
+				continue;
 			}
 			if (previous_frame_requested) {
 				StoredFrame *previous = previous_cached_frame();
@@ -958,6 +1181,7 @@ private:
 	// IDs are stable across front eviction; no pointer or iterator is retained.
 	uint64_t next_frame_sequence_ = 1;
 	std::optional<CommandType> pending_navigation_command_;
+	bool pending_instant_jump_ = false;
 	std::optional<uint64_t> displayed_frame_id_;
 	std::optional<uint64_t> navigation_cursor_id_;
 	std::optional<uint64_t> newest_retained_frame_id_;
@@ -1081,6 +1305,15 @@ extern "C" void replay_frame_worker_previous_frame(void *worker)
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::PreviousFrame);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue previous-frame command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_jump_back_2s(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::JumpBack2s);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue instant-jump command: %s", error.what());
 	}
 }
 
