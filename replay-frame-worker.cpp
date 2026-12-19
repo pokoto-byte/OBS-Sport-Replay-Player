@@ -151,7 +151,7 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
-	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, NextFrame, Restart, ClearHistory, ConfigureDynamic,
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, NextFrame, PreviousFrame, Restart, ClearHistory, ConfigureDynamic,
 					 ConfigureHistory };
 
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
@@ -210,6 +210,7 @@ public:
 						break;
 					}
 				}
+
 				bool accepted = false;
 				if (pending_index != command_count_) {
 					commands_[pending_index].dynamic_speed_enabled = dynamic_speed_enabled;
@@ -300,6 +301,20 @@ private:
 			dynamic_event_applied_ = true;
 			++next_event_index_;
 		}
+	}
+
+	void reconcile_dynamic_schedule(replaycore::PlaybackController &clock, double position)
+	{
+		next_event_index_ = 0;
+		dynamic_event_applied_ = false;
+		int active_speed = base_speed_;
+		while (next_event_index_ < scheduled_count_ &&
+			scheduled_events_[next_event_index_].time_seconds <= position) {
+			active_speed = scheduled_events_[next_event_index_].speed_percent;
+			dynamic_event_applied_ = true;
+			++next_event_index_;
+		}
+		clock.setSpeed(dynamic_event_applied_ ? active_speed : base_speed_);
 	}
 
 	void initialize_schedule(replaycore::PlaybackController &clock)
@@ -454,6 +469,73 @@ private:
 		displayed_duration_ = duration;
 	}
 
+	std::optional<size_t> history_index(uint64_t sequence_id) const noexcept
+	{
+		for (size_t index = 0; index < history_.size(); ++index) {
+			if (history_[index].sequence_id == sequence_id)
+				return index;
+		}
+		return std::nullopt;
+	}
+
+	StoredFrame *find_history_frame(uint64_t sequence_id) noexcept
+	{
+		const auto index = history_index(sequence_id);
+		return index ? &history_[*index] : nullptr;
+	}
+
+	StoredFrame *previous_cached_frame() noexcept
+	{
+		if (!displayed_frame_id_ || !navigation_cursor_id_ || *displayed_frame_id_ != *navigation_cursor_id_)
+			return nullptr;
+		const auto index = history_index(*navigation_cursor_id_);
+		if (!index || *index == 0)
+			return nullptr;
+		return &history_[*index - 1];
+	}
+
+	StoredFrame *next_cached_frame() noexcept
+	{
+		if (!navigation_cursor_id_)
+			return nullptr;
+		const auto index = history_index(*navigation_cursor_id_);
+		if (!index || *index + 1 >= history_.size())
+			return nullptr;
+		return &history_[*index + 1];
+	}
+
+	bool output_cached_frame(replaycore::PlaybackController &clock, StoredFrame &stored,
+						std::optional<double> target, bool rebase_after) noexcept
+	{
+		if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
+			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
+			return false;
+		}
+		if (target)
+			apply_due_events(clock, *target);
+
+		obs_source_frame frame = {};
+		frame.data[0] = stored.pixels.data();
+		frame.linesize[0] = stored.stride;
+		frame.width = stored.width;
+		frame.height = stored.height;
+		frame.timestamp = std::max(os_gettime_ns(), last_output_timestamp_ + 1);
+		frame.format = stored.format;
+		frame.full_range = true;
+		obs_source_output_video(source_, &frame);
+		last_output_timestamp_ = frame.timestamp;
+		clock.framePresented(stored.duration);
+		if (rebase_after &&
+			!clock.rebaseToPresentedFrame(stored.pts, stored.duration,
+				replaycore::PlaybackController::Clock::now())) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not rebase clock after cached frame navigation");
+			return false;
+		}
+		navigation_cursor_id_ = stored.sequence_id;
+		record_presented_frame(stored.sequence_id, stored.pts, stored.duration, true);
+		return true;
+	}
+
 	void reset_playback_navigation_state() noexcept
 	{
 		clear_history();
@@ -462,12 +544,15 @@ private:
 		logical_video_position_pts_.reset();
 		decoder_frontier_id_.reset();
 		decoder_frontier_pts_.reset();
+		first_media_pts_.reset();
 		next_frame_sequence_ = 1;
-		pending_next_frames_ = 0;
+		pending_navigation_command_.reset();
 	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
 	{
+		if (pending_navigation_command_)
+			return false;
 		if (clear_history_pending_) {
 			clear_history_pending_ = false;
 			history_collection_active_ = false;
@@ -492,8 +577,12 @@ private:
 				break;
 			case CommandType::NextFrame:
 				if (playing && command.file_generation == file_generation_)
-					++pending_next_frames_;
-				break;
+					pending_navigation_command_ = CommandType::NextFrame;
+				return false;
+			case CommandType::PreviousFrame:
+				if (playing && command.file_generation == file_generation_)
+					pending_navigation_command_ = CommandType::PreviousFrame;
+				return false;
 			case CommandType::Restart:
 				if (command.file_generation == file_generation_) {
 					if (path_.empty()) {
@@ -559,69 +648,171 @@ private:
 		Scaler scaler(nullptr, sws_freeContext);
 		Image image;
 		bool presented = false;
+		struct PendingDecodedFrame {
+			uint64_t sequence_id;
+			double pts;
+			std::optional<double> duration;
+		};
+		std::optional<PendingDecodedFrame> pending_decoded_frame;
 		for (;;) {
 			bool stepping_frame = false;
+			bool previous_frame_requested = false;
+			bool use_cached_frame = false;
+			bool use_pending_decoded_frame = false;
+			std::optional<uint64_t> cached_frame_id;
 			{
 				std::unique_lock lock(mutex_);
 				for (;;) {
 					if (stopping_ || generation != generation_ || apply_commands(clock, true))
 						return;
-					if (pending_next_frames_ != 0) {
-						--pending_next_frames_;
+					if (pending_navigation_command_) {
+						const auto command = *pending_navigation_command_;
+						pending_navigation_command_.reset();
 						clock.pause();
+						if (command == CommandType::PreviousFrame) {
+							previous_frame_requested = true;
+							break;
+						}
+						if (StoredFrame *next = next_cached_frame())
+							cached_frame_id = next->sequence_id;
+						use_cached_frame = cached_frame_id.has_value();
+						if (!use_cached_frame && pending_decoded_frame)
+							use_pending_decoded_frame = true;
 						stepping_frame = true;
 						break;
 					}
 					if (!clock.paused())
+					{
+						if (StoredFrame *next = next_cached_frame()) {
+							cached_frame_id = next->sequence_id;
+							use_cached_frame = true;
+							break;
+						}
 						break;
+					}
 					changed_.wait(lock, [&] {
-						return stopping_ || generation != generation_ || command_count_ != 0 ||
-							clear_history_pending_ || pending_next_frames_ != 0;
+						return stopping_ || generation != generation_ || command_count_ != 0 || clear_history_pending_ ||
+							pending_navigation_command_.has_value();
 					});
 				}
 			}
-			const auto result = decoder.readNextFrame();
-			if (result != replaycore::VideoDecoder::ReadResult::Frame) {
-				if (result == replaycore::VideoDecoder::ReadResult::Error)
-					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
-				else if (!presented)
-					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Video contains no valid frames", path.c_str());
-				if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
-					std::lock_guard lock(mutex_);
-					if (stopping_ || generation != generation_)
+			if (previous_frame_requested) {
+				StoredFrame *previous = previous_cached_frame();
+				if (previous && first_media_pts_) {
+					reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
+					if (!output_cached_frame(clock, *previous, std::nullopt, true))
 						return;
-					if (stepping_frame)
-						return;
-					if (loop_playback_ && presented) {
-						++generation_;
-					} else if (clear_at_eof_) {
-						obs_source_output_video(source_, nullptr);
-					}
 				}
-				return;
-			}
-			const AVFrame *decoded = decoder.frame();
-			if (!decoded) {
-				blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Decoder returned a missing frame", path.c_str());
-				return;
-			}
-			if (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))
 				continue;
+			}
+			if (use_cached_frame) {
+				StoredFrame *cached_frame = cached_frame_id ? find_history_frame(*cached_frame_id) : nullptr;
+				if (!cached_frame)
+					continue;
+				const auto target = clock.scheduleFrame(cached_frame->pts);
+				if (!target || !std::isfinite(*target)) {
+					blog(LOG_WARNING, "[OBS Sport Replay Player] Could not schedule cached frame navigation");
+					continue;
+				}
+				std::unique_lock lock(mutex_);
+				bool previous_during_wait = false;
+				for (;;) {
+					if (stopping_ || generation != generation_ || apply_commands(clock, true))
+						return;
+					if (pending_navigation_command_) {
+						const auto command = *pending_navigation_command_;
+						pending_navigation_command_.reset();
+						clock.pause();
+						if (command == CommandType::PreviousFrame) {
+							previous_during_wait = true;
+							break;
+						}
+						stepping_frame = true;
+						break;
+					}
+					if (stepping_frame)
+						break;
+					const auto remaining = clock.secondsUntil(*target);
+					if (!remaining) {
+						changed_.wait(lock, [&] {
+							return stopping_ || generation != generation_ || command_count_ != 0 ||
+								pending_navigation_command_.has_value();
+						});
+						continue;
+					}
+					if (*remaining <= 0)
+						break;
+					changed_.wait_for(lock, std::chrono::duration<double>(std::min(*remaining, 1.0)));
+				}
+				lock.unlock();
+				if (previous_during_wait) {
+					StoredFrame *previous = previous_cached_frame();
+					if (previous && first_media_pts_) {
+						reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
+						if (!output_cached_frame(clock, *previous, std::nullopt, true))
+							return;
+					}
+					continue;
+				}
+				cached_frame = cached_frame_id ? find_history_frame(*cached_frame_id) : nullptr;
+				if (!cached_frame)
+					continue;
+				if (!output_cached_frame(clock, *cached_frame, target, stepping_frame))
+					return;
+				continue;
+			}
+			if (!use_pending_decoded_frame) {
+				const auto result = decoder.readNextFrame();
+				if (result != replaycore::VideoDecoder::ReadResult::Frame) {
+					if (result == replaycore::VideoDecoder::ReadResult::Error)
+						blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
+					else if (!presented)
+						blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Video contains no valid frames", path.c_str());
+					if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
+						std::lock_guard lock(mutex_);
+						if (stopping_ || generation != generation_)
+							return;
+						if (stepping_frame)
+							return;
+						if (loop_playback_ && presented) {
+							++generation_;
+						} else if (clear_at_eof_) {
+							obs_source_output_video(source_, nullptr);
+						}
+					}
+					return;
+				}
+				const AVFrame *decoded = decoder.frame();
+				if (!decoded) {
+					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Decoder returned a missing frame", path.c_str());
+					return;
+				}
+				if (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))
+					continue;
 
-			std::string error;
-			if (!convert_frame(decoded, image, scaler, error)) {
-			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), error.c_str());
-				return;
+				std::string error;
+				if (!convert_frame(decoded, image, scaler, error)) {
+					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), error.c_str());
+					return;
+				}
+				const auto frame_pts = decoder.frameTimestampSeconds();
+				const auto frame_duration = decoder.frameDurationSeconds();
+				if (!frame_pts || !std::isfinite(*frame_pts)) {
+					blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing or invalid decoded frame timestamp", path.c_str());
+					return;
+				}
+				if (!first_media_pts_)
+					first_media_pts_ = *frame_pts;
+				const uint64_t frame_sequence_id = next_frame_sequence_++;
+				pending_decoded_frame = PendingDecodedFrame{frame_sequence_id, *frame_pts, frame_duration};
+				decoder_frontier_id_ = frame_sequence_id;
+				decoder_frontier_pts_ = *frame_pts;
 			}
-			const auto frame_pts = decoder.frameTimestampSeconds();
-			const auto frame_duration = decoder.frameDurationSeconds();
-			if (!frame_pts || !std::isfinite(*frame_pts)) {
-				blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing or invalid decoded frame timestamp", path.c_str());
+			if (!pending_decoded_frame)
 				return;
-			}
-			const uint64_t frame_sequence_id = next_frame_sequence_++;
-			decoder_frontier_id_ = frame_sequence_id;
-			decoder_frontier_pts_ = *frame_pts;
+			const double frame_pts = pending_decoded_frame->pts;
+			const auto frame_duration = pending_decoded_frame->duration;
+			const uint64_t frame_sequence_id = pending_decoded_frame->sequence_id;
 			const auto target = clock.scheduleFrame(frame_pts);
 			if (!target || !std::isfinite(*target)) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
@@ -629,26 +820,43 @@ private:
 			}
 
 			std::unique_lock lock(mutex_);
+			bool previous_during_wait = false;
 			for (;;) {
 				if (stopping_ || generation != generation_ || apply_commands(clock, true))
 					return;
-				if (!stepping_frame && pending_next_frames_ != 0) {
-					--pending_next_frames_;
+				if (pending_navigation_command_) {
+					const auto command = *pending_navigation_command_;
+					pending_navigation_command_.reset();
 					clock.pause();
-					stepping_frame = true;
+					if (command == CommandType::PreviousFrame)
+						previous_during_wait = true;
+					else
+						stepping_frame = true;
+					break;
 				}
 				if (stepping_frame)
 					break;
 				const auto remaining = clock.secondsUntil(*target);
 				if (!remaining) {
 					changed_.wait(lock, [&] {
-						return stopping_ || generation != generation_ || command_count_ != 0 || pending_next_frames_ != 0;
+						return stopping_ || generation != generation_ || command_count_ != 0 ||
+							pending_navigation_command_.has_value();
 					});
 					continue;
 				}
 				if (*remaining <= 0)
 					break;
 				changed_.wait_for(lock, std::chrono::duration<double>(std::min(*remaining, 1.0)));
+			}
+			lock.unlock();
+			if (previous_during_wait) {
+				StoredFrame *previous = previous_cached_frame();
+				if (previous && first_media_pts_) {
+					reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
+					if (!output_cached_frame(clock, *previous, std::nullopt, true))
+						return;
+				}
+				continue;
 			}
 			apply_due_events(clock, *target);
 			if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
@@ -667,17 +875,18 @@ private:
 			last_output_timestamp_ = frame.timestamp;
 			clock.framePresented(frame_duration);
 			if (stepping_frame &&
-				!clock.rebaseToPresentedFrame(*frame_pts, frame_duration, replaycore::PlaybackController::Clock::now())) {
+				!clock.rebaseToPresentedFrame(frame_pts, frame_duration, replaycore::PlaybackController::Clock::now())) {
 				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not rebase clock after next-frame step");
 				return;
 			}
 			try {
-				const bool retained = retain_presented_frame(image, *frame_pts, frame_duration, frame_sequence_id);
-				record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, retained);
+				const bool retained = retain_presented_frame(image, frame_pts, frame_duration, frame_sequence_id);
+				record_presented_frame(frame_sequence_id, frame_pts, frame_duration, retained);
 			} catch (const std::bad_alloc &) {
 				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history");
-				record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, false);
+				record_presented_frame(frame_sequence_id, frame_pts, frame_duration, false);
 			}
+			pending_decoded_frame.reset();
 			presented = true;
 		}
 	}
@@ -748,7 +957,7 @@ private:
 	// the newest retained entry during forward playback, and logical positions are PTS.
 	// IDs are stable across front eviction; no pointer or iterator is retained.
 	uint64_t next_frame_sequence_ = 1;
-	size_t pending_next_frames_ = 0;
+	std::optional<CommandType> pending_navigation_command_;
 	std::optional<uint64_t> displayed_frame_id_;
 	std::optional<uint64_t> navigation_cursor_id_;
 	std::optional<uint64_t> newest_retained_frame_id_;
@@ -757,6 +966,7 @@ private:
 	std::optional<double> displayed_duration_;
 	std::optional<double> logical_video_position_pts_;
 	std::optional<double> decoder_frontier_pts_;
+	std::optional<double> first_media_pts_;
 	bool active_dynamic_enabled_ = false;
 	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> active_dynamic_events_{};
 	std::array<ScheduledEvent, REPLAY_FRAME_WORKER_EVENT_COUNT> scheduled_events_{};
@@ -862,6 +1072,15 @@ extern "C" void replay_frame_worker_next_frame(void *worker)
 		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::NextFrame);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue next-frame command: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_previous_frame(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::PreviousFrame);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue previous-frame command: %s", error.what());
 	}
 }
 

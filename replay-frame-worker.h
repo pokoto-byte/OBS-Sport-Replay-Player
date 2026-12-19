@@ -27,6 +27,7 @@ void replay_frame_worker_set_speed(void *worker, int percent);
 void replay_frame_worker_change_speed(void *worker, int delta);
 void replay_frame_worker_toggle_pause(void *worker);
 void replay_frame_worker_next_frame(void *worker);
+void replay_frame_worker_previous_frame(void *worker);
 void replay_frame_worker_restart(void *worker);
 void replay_frame_worker_destroy(void *worker);
 

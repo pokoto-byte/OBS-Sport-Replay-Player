@@ -22,6 +22,7 @@ struct replay_player {
 	obs_hotkey_id speed_down;
 	obs_hotkey_id pause_resume;
 	obs_hotkey_id next_frame;
+	obs_hotkey_id previous_frame;
 	obs_hotkey_id restart;
 };
 
@@ -85,6 +86,14 @@ static void next_frame_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey
 	UNUSED_PARAMETER(hotkey);
 	if (pressed)
 		replay_frame_worker_next_frame(((struct replay_player *)data)->worker);
+}
+
+static void previous_frame_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		replay_frame_worker_previous_frame(((struct replay_player *)data)->worker);
 }
 
 static void replay_player_update(void *data, obs_data_t *settings)
@@ -189,10 +198,13 @@ static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
 								pause_resume_hotkey, player);
 	player->next_frame = obs_hotkey_register_source(source, "PokotoReplayPlayer.NextFrame", "Next Frame",
 								next_frame_hotkey, player);
+	player->previous_frame = obs_hotkey_register_source(source, "PokotoReplayPlayer.PreviousFrame", "Previous Frame",
+								previous_frame_hotkey, player);
 	player->restart = obs_hotkey_register_source(source, "PokotoReplayPlayer.Restart", "Restart Replay",
 							 restart_hotkey, player);
 	if (player->speed_up == OBS_INVALID_HOTKEY_ID || player->speed_down == OBS_INVALID_HOTKEY_ID ||
 		player->pause_resume == OBS_INVALID_HOTKEY_ID || player->next_frame == OBS_INVALID_HOTKEY_ID ||
+		player->previous_frame == OBS_INVALID_HOTKEY_ID ||
 		player->restart == OBS_INVALID_HOTKEY_ID)
 		blog(LOG_WARNING, "[OBS Sport Replay Player] Could not register one or more source hotkeys");
 	replay_player_update(player, settings);
@@ -206,6 +218,7 @@ static void replay_player_destroy(void *data)
 	obs_hotkey_unregister(player->speed_down);
 	obs_hotkey_unregister(player->pause_resume);
 	obs_hotkey_unregister(player->next_frame);
+	obs_hotkey_unregister(player->previous_frame);
 	obs_hotkey_unregister(player->restart);
 	replay_frame_worker_destroy(player->worker);
 	bfree(player->manual_path);
