@@ -19,9 +19,12 @@ extern "C" {
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -34,6 +37,42 @@ struct Image {
 	int height = 0;
 	int stride = 0;
 };
+
+struct StoredFrame {
+	std::vector<uint8_t> pixels;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	uint32_t stride = 0;
+	video_format format = VIDEO_FORMAT_RGBA;
+	double pts = 0;
+	std::optional<double> duration;
+};
+
+constexpr int MinimumHistoryMemoryMb = 32;
+constexpr int MaximumHistoryMemoryMb = 512;
+constexpr int DefaultHistoryMemoryMb = 256;
+
+int clamp_history_memory_mb(int memory_mb)
+{
+	return std::clamp(memory_mb, MinimumHistoryMemoryMb, MaximumHistoryMemoryMb);
+}
+
+bool checked_add_size(size_t left, size_t right, size_t &result)
+{
+	if (right > std::numeric_limits<size_t>::max() - left)
+		return false;
+	result = left + right;
+	return true;
+}
+
+bool history_budget_bytes(int memory_mb, size_t &result)
+{
+	const auto clamped = static_cast<size_t>(clamp_history_memory_mb(memory_mb));
+	if (clamped > std::numeric_limits<size_t>::max() / (1024u * 1024u))
+		return false;
+	result = clamped * 1024u * 1024u;
+	return true;
+}
 
 bool dynamic_events_equal(const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &left,
 				  const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &right)
@@ -107,7 +146,8 @@ bool convert_frame(const AVFrame *frame, Image &image, Scaler &scaler, std::stri
 
 class FrameWorker {
 public:
-	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart, ConfigureDynamic };
+	enum class CommandType { SetSpeed, ChangeSpeed, TogglePause, Restart, ClearHistory, ConfigureDynamic,
+					 ConfigureHistory };
 
 	explicit FrameWorker(obs_source_t *source) : source_(source), thread_(&FrameWorker::run, this) {}
 	~FrameWorker()
@@ -148,7 +188,8 @@ public:
 	}
 
 	void configure(bool loop_playback, bool clear_at_eof, bool dynamic_speed_enabled,
-			const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &events)
+			const std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> &events,
+			bool frame_history_enabled, int frame_history_memory_mb)
 	{
 		{
 			std::lock_guard lock(mutex_);
@@ -195,6 +236,11 @@ public:
 			if (stopping_)
 				return;
 			if (command_count_ == commands_.size()) {
+				if (type == CommandType::ClearHistory) {
+					clear_history_pending_ = true;
+					changed_.notify_one();
+					return;
+				}
 				blog(LOG_WARNING, "[OBS Sport Replay Player] Command queue is full; command rejected");
 				return;
 			}
@@ -211,6 +257,8 @@ private:
 		uint64_t file_generation = 0;
 		bool dynamic_speed_enabled = false;
 		std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> dynamic_events{};
+		bool frame_history_enabled = true;
+		int frame_history_memory_mb = DefaultHistoryMemoryMb;
 	};
 
 	struct ScheduledEvent {
@@ -282,8 +330,74 @@ private:
 		schedule_initialized_ = playing;
 	}
 
+	void clear_history() noexcept
+	{
+		history_.clear();
+		history_used_bytes_ = 0;
+	}
+
+	void trim_history() noexcept
+	{
+		while (!history_.empty() && history_used_bytes_ > history_budget_bytes_) {
+			size_t entry_bytes = 0;
+			if (!history_entry_bytes(history_.front(), entry_bytes) || entry_bytes > history_used_bytes_) {
+				clear_history();
+				return;
+			}
+			history_used_bytes_ -= entry_bytes;
+			history_.pop_front();
+		}
+	}
+
+	static bool history_entry_bytes(const StoredFrame &frame, size_t &result) noexcept
+	{
+		return checked_add_size(sizeof(StoredFrame), frame.pixels.capacity(), result);
+	}
+
+	void retain_presented_frame(const Image &image, double pts, std::optional<double> duration)
+	{
+		if (!frame_history_enabled_active_ || !history_collection_active_)
+			return;
+
+		size_t candidate_bytes = 0;
+		if (!checked_add_size(sizeof(StoredFrame), image.pixels.size(), candidate_bytes) ||
+			candidate_bytes > history_budget_bytes_)
+			return;
+
+		while (!history_.empty() && history_used_bytes_ > history_budget_bytes_ - candidate_bytes) {
+			size_t entry_bytes = 0;
+			if (!history_entry_bytes(history_.front(), entry_bytes) || entry_bytes > history_used_bytes_) {
+				clear_history();
+				break;
+			}
+			history_used_bytes_ -= entry_bytes;
+			history_.pop_front();
+		}
+
+		StoredFrame stored;
+		stored.pixels.assign(image.pixels.begin(), image.pixels.end());
+		stored.width = static_cast<uint32_t>(image.width);
+		stored.height = static_cast<uint32_t>(image.height);
+		stored.stride = static_cast<uint32_t>(image.stride);
+		stored.format = VIDEO_FORMAT_RGBA;
+		stored.pts = pts;
+		stored.duration = duration;
+		size_t actual_bytes = 0;
+		if (!history_entry_bytes(stored, actual_bytes) ||
+			actual_bytes > history_budget_bytes_ ||
+			history_used_bytes_ > history_budget_bytes_ - actual_bytes)
+			return;
+		history_used_bytes_ += actual_bytes;
+		history_.push_back(std::move(stored));
+	}
+
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
 	{
+		if (clear_history_pending_) {
+			clear_history_pending_ = false;
+			history_collection_active_ = false;
+			clear_history();
+		}
 		while (command_count_ != 0) {
 			const auto command = commands_[command_head_];
 			command_head_ = (command_head_ + 1) % commands_.size();
@@ -312,16 +426,32 @@ private:
 					return true;
 				}
 				break;
+			case CommandType::ClearHistory:
+				history_collection_active_ = false;
+				clear_history();
+				break;
 			case CommandType::ConfigureDynamic:
 				apply_dynamic_configuration(clock, command.dynamic_speed_enabled, command.dynamic_events, playing);
 				break;
+			case CommandType::ConfigureHistory:
+				frame_history_enabled_active_ = command.frame_history_enabled;
+				if (!history_budget_bytes(command.frame_history_memory_mb, history_budget_bytes_))
+					history_budget_bytes_ = static_cast<size_t>(DefaultHistoryMemoryMb) * 1024u * 1024u;
+				if (!frame_history_enabled_active_)
+					clear_history();
+				else
+					trim_history();
+				break;
 			}
 		}
+
 		return false;
 	}
 
 	void play(const std::string &path, uint64_t generation)
 	{
+		clear_history();
+		history_collection_active_ = true;
 		const auto local_path = std::filesystem::u8path(path);
 		std::error_code ec;
 		if (!local_path.is_absolute() || local_path.root_name().native().size() != 2 ||
@@ -357,7 +487,9 @@ private:
 						return;
 					if (!clock.paused())
 						break;
-					changed_.wait(lock, [&] { return stopping_ || generation != generation_ || command_count_ != 0; });
+					changed_.wait(lock, [&] {
+						return stopping_ || generation != generation_ || command_count_ != 0 || clear_history_pending_;
+					});
 				}
 			}
 			const auto result = decoder.readNextFrame();
@@ -391,7 +523,9 @@ private:
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), error.c_str());
 				return;
 			}
-			const auto target = clock.scheduleFrame(decoder.frameTimestampSeconds());
+			const auto frame_pts = decoder.frameTimestampSeconds();
+			const auto frame_duration = decoder.frameDurationSeconds();
+			const auto target = clock.scheduleFrame(frame_pts);
 			if (!target || !std::isfinite(*target)) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
 				return;
@@ -425,7 +559,12 @@ private:
 			frame.full_range = true;
 			obs_source_output_video(source_, &frame);
 			last_output_timestamp_ = frame.timestamp;
-			clock.framePresented(decoder.frameDurationSeconds());
+			clock.framePresented(frame_duration);
+			try {
+				retain_presented_frame(image, *frame_pts, frame_duration);
+			} catch (const std::bad_alloc &) {
+				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history");
+			}
 			presented = true;
 		}
 	}
@@ -439,7 +578,9 @@ private:
 				uint64_t generation;
 				{
 					std::unique_lock lock(mutex_);
-					changed_.wait(lock, [&] { return stopping_ || generation_ != handled || command_count_ != 0; });
+					changed_.wait(lock, [&] {
+						return stopping_ || generation_ != handled || command_count_ != 0 || clear_history_pending_;
+					});
 					if (stopping_)
 						return;
 					if (generation_ == handled) {
@@ -452,8 +593,11 @@ private:
 					handled = generation;
 					path = path_;
 				}
-				if (path.empty())
+				clear_history();
+				if (path.empty()) {
+					history_collection_active_ = false;
 					continue;
+				}
 
 				try {
 					play(path, generation);
@@ -476,9 +620,17 @@ private:
 	std::array<Command, 128> commands_{};
 	size_t command_head_ = 0;
 	size_t command_count_ = 0;
+	bool clear_history_pending_ = false;
 	int base_speed_ = 100;
 	bool dynamic_speed_enabled_ = false;
 	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> dynamic_events_{};
+	bool frame_history_enabled_ = true;
+	int frame_history_memory_mb_ = DefaultHistoryMemoryMb;
+	bool frame_history_enabled_active_ = true;
+	bool history_collection_active_ = false;
+	size_t history_budget_bytes_ = static_cast<size_t>(DefaultHistoryMemoryMb) * 1024u * 1024u;
+	std::deque<StoredFrame> history_;
+	size_t history_used_bytes_ = 0;
 	bool active_dynamic_enabled_ = false;
 	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> active_dynamic_events_{};
 	std::array<ScheduledEvent, REPLAY_FRAME_WORKER_EVENT_COUNT> scheduled_events_{};
@@ -498,12 +650,14 @@ private:
 
 extern "C" void replay_frame_worker_configure(
 	void *worker, bool loop_playback, bool clear_at_eof, bool dynamic_speed_enabled,
-	const replay_frame_worker_event events[REPLAY_FRAME_WORKER_EVENT_COUNT])
+	const replay_frame_worker_event events[REPLAY_FRAME_WORKER_EVENT_COUNT],
+	bool frame_history_enabled, int frame_history_memory_mb)
 {
 	try {
 		std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> event_copy{};
 		std::copy(events, events + REPLAY_FRAME_WORKER_EVENT_COUNT, event_copy.begin());
-		static_cast<FrameWorker *>(worker)->configure(loop_playback, clear_at_eof, dynamic_speed_enabled, event_copy);
+		static_cast<FrameWorker *>(worker)->configure(loop_playback, clear_at_eof, dynamic_speed_enabled, event_copy,
+			frame_history_enabled, frame_history_memory_mb);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not configure playback lifecycle: %s", error.what());
 	}
@@ -537,6 +691,15 @@ extern "C" void replay_frame_worker_update(void *worker, const char *path)
 		static_cast<FrameWorker *>(worker)->update(path);
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not update file path: %s", error.what());
+	}
+}
+
+extern "C" void replay_frame_worker_clear_history(void *worker)
+{
+	try {
+		static_cast<FrameWorker *>(worker)->enqueue(FrameWorker::CommandType::ClearHistory);
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not queue frame history cleanup: %s", error.what());
 	}
 }
 

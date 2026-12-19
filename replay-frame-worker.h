@@ -17,10 +17,12 @@ struct replay_frame_worker_event {
 
 void *replay_frame_worker_create(obs_source_t *source);
 void replay_frame_worker_update(void *worker, const char *path);
+void replay_frame_worker_clear_history(void *worker);
 bool replay_frame_worker_copy_loaded_path(void *worker, char *buffer, size_t buffer_size);
 void replay_frame_worker_configure(void *worker, bool loop_playback, bool clear_at_eof,
 					   bool dynamic_speed_enabled,
-					   const struct replay_frame_worker_event events[REPLAY_FRAME_WORKER_EVENT_COUNT]);
+					   const struct replay_frame_worker_event events[REPLAY_FRAME_WORKER_EVENT_COUNT],
+					   bool frame_history_enabled, int frame_history_memory_mb);
 void replay_frame_worker_set_speed(void *worker, int percent);
 void replay_frame_worker_change_speed(void *worker, int delta);
 void replay_frame_worker_toggle_pause(void *worker);

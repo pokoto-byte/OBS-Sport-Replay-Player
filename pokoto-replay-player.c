@@ -15,6 +15,8 @@ struct replay_player {
 	int fixed_speed;
 	bool dynamic_speed_enabled;
 	struct replay_frame_worker_event dynamic_events[REPLAY_FRAME_WORKER_EVENT_COUNT];
+	bool frame_history_enabled;
+	int frame_history_memory_mb;
 	char *manual_path;
 	obs_hotkey_id speed_up;
 	obs_hotkey_id speed_down;
@@ -29,6 +31,8 @@ static const char *close_when_inactive_key = "close_when_inactive";
 static const char *fixed_speed_key = "fixed_speed_percent";
 static const char *loaded_replay_key = "currently_loaded_replay";
 static const char *dynamic_speed_enabled_key = "dynamic_speed_enabled";
+static const char *frame_history_enabled_key = "enable_frame_history";
+static const char *frame_history_memory_key = "frame_history_memory_mb";
 static const char *dynamic_event_enabled_keys[REPLAY_FRAME_WORKER_EVENT_COUNT] = {
 	"dynamic_event_1_enabled", "dynamic_event_2_enabled", "dynamic_event_3_enabled"};
 static const char *dynamic_event_time_keys[REPLAY_FRAME_WORKER_EVENT_COUNT] = {
@@ -92,6 +96,13 @@ static void replay_player_update(void *data, obs_data_t *settings)
 	const bool fixed_speed_changed = player->fixed_speed != fixed_speed;
 	player->fixed_speed = fixed_speed;
 	player->dynamic_speed_enabled = obs_data_get_bool(settings, dynamic_speed_enabled_key);
+	player->frame_history_enabled = obs_data_get_bool(settings, frame_history_enabled_key);
+	player->frame_history_memory_mb = (int)obs_data_get_int(settings, frame_history_memory_key);
+	if (player->frame_history_memory_mb < 32)
+		player->frame_history_memory_mb = 32;
+	else if (player->frame_history_memory_mb > 512)
+		player->frame_history_memory_mb = 512;
+	obs_data_set_int(settings, frame_history_memory_key, player->frame_history_memory_mb);
 	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
 		player->dynamic_events[i].enabled = obs_data_get_bool(settings, dynamic_event_enabled_keys[i]);
 		player->dynamic_events[i].time_seconds = (int)obs_data_get_int(settings, dynamic_event_time_keys[i]);
@@ -112,7 +123,8 @@ static void replay_player_update(void *data, obs_data_t *settings)
 			player->close_when_inactive = true;
 	}
 	replay_frame_worker_configure(player->worker, player->loop_playback, player->clear_at_eof,
-						  player->dynamic_speed_enabled, player->dynamic_events);
+						  player->dynamic_speed_enabled, player->dynamic_events,
+						  player->frame_history_enabled, player->frame_history_memory_mb);
 	if (fixed_speed_changed)
 		replay_frame_worker_set_speed(player->worker, player->fixed_speed);
 	if (!player->auto_play_latest) {
@@ -147,6 +159,7 @@ static void replay_player_activate(void *data)
 static void replay_player_deactivate(void *data)
 {
 	struct replay_player *player = data;
+	replay_frame_worker_clear_history(player->worker);
 	if (player->auto_play_latest || player->close_when_inactive)
 		replay_frame_worker_update(player->worker, "");
 }
@@ -220,6 +233,16 @@ static bool playback_speed_properties_modified(obs_properties_t *properties, obs
 	return true;
 }
 
+static bool frame_navigation_properties_modified(obs_properties_t *properties, obs_property_t *property,
+										 obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_t *memory = obs_properties_get(properties, frame_history_memory_key);
+	if (memory)
+		obs_property_set_enabled(memory, obs_data_get_bool(settings, frame_history_enabled_key));
+	return true;
+}
+
 static obs_properties_t *replay_player_properties(void *data)
 {
 	obs_properties_t *properties = obs_properties_create();
@@ -278,6 +301,19 @@ static obs_properties_t *replay_player_properties(void *data)
 											 playback_speed_properties_modified);
 	obs_properties_add_group(properties, "playback_speed_section", "Playback Speed", OBS_GROUP_NORMAL,
 					 dynamic_properties);
+
+	obs_properties_t *frame_navigation_properties = obs_properties_create();
+	obs_property_t *frame_history_enabled =
+		obs_properties_add_bool(frame_navigation_properties, frame_history_enabled_key, "Enable Frame History");
+	obs_property_set_long_description(frame_history_enabled, "Stores recent frames for backward navigation.");
+	obs_property_t *frame_history_memory = obs_properties_add_int_slider(frame_navigation_properties,
+												 frame_history_memory_key, "Frame History Memory (MB)", 32, 512, 1);
+	obs_property_set_long_description(frame_history_memory, "Maximum RAM used for stored video frames.");
+	if (data)
+		obs_property_set_enabled(frame_history_memory, ((struct replay_player *)data)->frame_history_enabled);
+	obs_property_set_modified_callback(frame_history_enabled, frame_navigation_properties_modified);
+	obs_properties_add_group(properties, "frame_navigation_section", "Frame Navigation", OBS_GROUP_NORMAL,
+					 frame_navigation_properties);
 	return properties;
 }
 
@@ -289,6 +325,8 @@ static void replay_player_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, close_when_inactive_key, false);
 	obs_data_set_default_int(settings, fixed_speed_key, 100);
 	obs_data_set_default_bool(settings, dynamic_speed_enabled_key, false);
+	obs_data_set_default_bool(settings, frame_history_enabled_key, true);
+	obs_data_set_default_int(settings, frame_history_memory_key, 256);
 	obs_data_set_default_bool(settings, dynamic_event_enabled_keys[0], true);
 	obs_data_set_default_int(settings, dynamic_event_time_keys[0], 0);
 	obs_data_set_default_int(settings, dynamic_event_speed_keys[0], 100);
