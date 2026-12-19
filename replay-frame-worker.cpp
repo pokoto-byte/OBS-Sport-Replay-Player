@@ -40,6 +40,7 @@ struct Image {
 
 struct StoredFrame {
 	std::vector<uint8_t> pixels;
+	uint64_t sequence_id = 0;
 	uint32_t width = 0;
 	uint32_t height = 0;
 	uint32_t stride = 0;
@@ -338,6 +339,33 @@ private:
 	{
 		history_.clear();
 		history_used_bytes_ = 0;
+		displayed_frame_id_.reset();
+		navigation_cursor_id_.reset();
+		newest_retained_frame_id_.reset();
+	}
+
+	void synchronize_history_navigation_state() noexcept
+	{
+		if (history_.empty()) {
+			navigation_cursor_id_.reset();
+			newest_retained_frame_id_.reset();
+			displayed_frame_id_.reset();
+			return;
+		}
+
+		newest_retained_frame_id_ = history_.back().sequence_id;
+		bool cursor_found = false;
+		bool displayed_found = false;
+		for (const auto &frame : history_) {
+			cursor_found = cursor_found ||
+				(navigation_cursor_id_ && frame.sequence_id == *navigation_cursor_id_);
+			displayed_found = displayed_found ||
+				(displayed_frame_id_ && frame.sequence_id == *displayed_frame_id_);
+		}
+		if (!cursor_found)
+			navigation_cursor_id_ = newest_retained_frame_id_;
+		if (!displayed_found)
+			displayed_frame_id_.reset();
 	}
 
 	void trim_history() noexcept
@@ -350,6 +378,7 @@ private:
 			}
 			history_used_bytes_ -= entry_bytes;
 			history_.pop_front();
+			synchronize_history_navigation_state();
 		}
 	}
 
@@ -361,21 +390,23 @@ private:
 		return checked_add_size(with_metadata, HistoryContainerOverheadBytes, result);
 	}
 
-	void retain_presented_frame(const Image &image, double pts, std::optional<double> duration)
+	bool retain_presented_frame(const Image &image, double pts, std::optional<double> duration,
+							uint64_t sequence_id)
 	{
 		if (!frame_history_enabled_active_ || !history_collection_active_)
-			return;
+			return false;
 
 		StoredFrame stored;
 		try {
 			stored.pixels.assign(image.pixels.begin(), image.pixels.end());
 		} catch (const std::exception &error) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not allocate frame history pixels: %s", error.what());
-			return;
+			return false;
 		} catch (...) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not allocate frame history pixels");
-			return;
+			return false;
 		}
+		stored.sequence_id = sequence_id;
 		stored.width = static_cast<uint32_t>(image.width);
 		stored.height = static_cast<uint32_t>(image.height);
 		stored.stride = static_cast<uint32_t>(image.stride);
@@ -384,7 +415,7 @@ private:
 		stored.duration = duration;
 		size_t candidate_bytes = 0;
 		if (!history_entry_bytes(stored, candidate_bytes) || candidate_bytes > history_budget_bytes_)
-			return;
+			return false;
 
 		while (!history_.empty() && history_used_bytes_ > history_budget_bytes_ - candidate_bytes) {
 			size_t entry_bytes = 0;
@@ -397,18 +428,41 @@ private:
 		}
 
 		if (history_used_bytes_ > history_budget_bytes_ - candidate_bytes)
-			return;
+			return false;
 
 		try {
 			history_.push_back(std::move(stored));
 		} catch (const std::exception &error) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history: %s", error.what());
-			return;
+			return false;
 		} catch (...) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history");
-			return;
+			return false;
 		}
 		history_used_bytes_ += candidate_bytes;
+		navigation_cursor_id_ = sequence_id;
+		synchronize_history_navigation_state();
+		return true;
+	}
+
+	void record_presented_frame(uint64_t sequence_id, double pts, std::optional<double> duration,
+							bool retained) noexcept
+	{
+		displayed_frame_id_ = retained ? std::optional<uint64_t>(sequence_id) : std::nullopt;
+		displayed_pts_ = pts;
+		logical_video_position_pts_ = pts;
+		displayed_duration_ = duration;
+	}
+
+	void reset_playback_navigation_state() noexcept
+	{
+		clear_history();
+		displayed_pts_.reset();
+		displayed_duration_.reset();
+		logical_video_position_pts_.reset();
+		decoder_frontier_id_.reset();
+		decoder_frontier_pts_.reset();
+		next_frame_sequence_ = 1;
 	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
@@ -470,8 +524,8 @@ private:
 
 	void play(const std::string &path, uint64_t generation)
 	{
-		clear_history();
-		history_collection_active_ = true;
+		reset_playback_navigation_state();
+		history_collection_active_ = false;
 		const auto local_path = std::filesystem::u8path(path);
 		std::error_code ec;
 		if (!local_path.is_absolute() || local_path.root_name().native().size() != 2 ||
@@ -486,6 +540,7 @@ private:
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 			return;
 		}
+		history_collection_active_ = true;
 		{
 			std::lock_guard lock(mutex_);
 			loaded_path_ = path;
@@ -545,6 +600,13 @@ private:
 			}
 			const auto frame_pts = decoder.frameTimestampSeconds();
 			const auto frame_duration = decoder.frameDurationSeconds();
+			if (!frame_pts || !std::isfinite(*frame_pts)) {
+				blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing or invalid decoded frame timestamp", path.c_str());
+				return;
+			}
+			const uint64_t frame_sequence_id = next_frame_sequence_++;
+			decoder_frontier_id_ = frame_sequence_id;
+			decoder_frontier_pts_ = *frame_pts;
 			const auto target = clock.scheduleFrame(frame_pts);
 			if (!target || !std::isfinite(*target)) {
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Missing, invalid or decreasing frame timestamp", path.c_str());
@@ -581,9 +643,11 @@ private:
 			last_output_timestamp_ = frame.timestamp;
 			clock.framePresented(frame_duration);
 			try {
-				retain_presented_frame(image, *frame_pts, frame_duration);
+				const bool retained = retain_presented_frame(image, *frame_pts, frame_duration, frame_sequence_id);
+				record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, retained);
 			} catch (const std::bad_alloc &) {
 				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history");
+				record_presented_frame(frame_sequence_id, *frame_pts, frame_duration, false);
 			}
 			presented = true;
 		}
@@ -613,7 +677,7 @@ private:
 					handled = generation;
 					path = path_;
 				}
-				clear_history();
+				reset_playback_navigation_state();
 				if (path.empty()) {
 					history_collection_active_ = false;
 					continue;
@@ -651,6 +715,18 @@ private:
 	size_t history_budget_bytes_ = static_cast<size_t>(DefaultHistoryMemoryMb) * 1024u * 1024u;
 	std::deque<StoredFrame> history_;
 	size_t history_used_bytes_ = 0;
+	// Navigation invariants: IDs refer only to retained entries, the cursor points to
+	// the newest retained entry during forward playback, and logical positions are PTS.
+	// IDs are stable across front eviction; no pointer or iterator is retained.
+	uint64_t next_frame_sequence_ = 1;
+	std::optional<uint64_t> displayed_frame_id_;
+	std::optional<uint64_t> navigation_cursor_id_;
+	std::optional<uint64_t> newest_retained_frame_id_;
+	std::optional<uint64_t> decoder_frontier_id_;
+	std::optional<double> displayed_pts_;
+	std::optional<double> displayed_duration_;
+	std::optional<double> logical_video_position_pts_;
+	std::optional<double> decoder_frontier_pts_;
 	bool active_dynamic_enabled_ = false;
 	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> active_dynamic_events_{};
 	std::array<ScheduledEvent, REPLAY_FRAME_WORKER_EVENT_COUNT> scheduled_events_{};
