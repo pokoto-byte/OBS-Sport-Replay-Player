@@ -181,6 +181,8 @@ public:
 		{
 			std::lock_guard lock(mutex_);
 			stopping_ = true;
+			if (active_token_)
+				active_token_->requestCancellation();
 		}
 		changed_.notify_one();
 		thread_.join();
@@ -194,9 +196,17 @@ public:
 			path_ = std::move(next);
 			++file_generation_;
 			++generation_;
-			obs_source_output_video(source_, nullptr);
+			if (active_token_)
+				active_token_->requestCancellation();
 		}
+		publish_clear();
 		changed_.notify_one();
+	}
+
+	void publish_clear() noexcept
+	{
+		std::lock_guard publication_lock(publication_mutex_);
+		obs_source_output_video(source_, nullptr);
 	}
 
 	bool copy_loaded_path(char *buffer, size_t buffer_size) const
@@ -598,7 +608,7 @@ private:
 		clock.pause();
 		if (active_dynamic_enabled_ && first_media_pts_ && std::isfinite(*first_media_pts_))
 			reconcile_dynamic_schedule(clock, std::max(0.0, target->pts - *first_media_pts_));
-		if (!output_cached_frame(clock, *target, std::nullopt, true))
+		if (!output_cached_frame(clock, *target, std::nullopt, true, generation))
 			return CachedJumpLookupStatus::InvalidPosition;
 		clock.resume();
 		return CachedJumpLookupStatus::Found;
@@ -620,6 +630,8 @@ private:
 
 		clock.pause();
 		if (!decoder.seekToFrame(target_pts, *first_media_pts_)) {
+			if (decoder.operationWasCancelled())
+				return CachedJumpLookupStatus::InvalidPosition;
 			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not seek to instant-jump target: %s",
 				decoder.lastError().c_str());
 			return CachedJumpLookupStatus::InvalidPosition;
@@ -669,6 +681,15 @@ private:
 			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
 			return CachedJumpLookupStatus::InvalidPosition;
 		}
+		if (decoder.operationWasCancelled())
+			return CachedJumpLookupStatus::InvalidPosition;
+		std::lock_guard publication_lock(publication_mutex_);
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_ ||
+				(active_token_ && active_token_->isCancellationRequested()))
+				return CachedJumpLookupStatus::InvalidPosition;
+		}
 		obs_source_frame frame = {};
 		frame.data[0] = image.pixels.data();
 		frame.linesize[0] = static_cast<uint32_t>(image.stride);
@@ -713,7 +734,7 @@ private:
 	}
 
 	bool output_cached_frame(replaycore::PlaybackController &clock, StoredFrame &stored,
-						std::optional<double> target, bool rebase_after) noexcept
+						std::optional<double> target, bool rebase_after, uint64_t generation) noexcept
 	{
 		if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
 			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
@@ -722,6 +743,12 @@ private:
 		if (target)
 			apply_due_events(clock, *target);
 
+		std::lock_guard publication_lock(publication_mutex_);
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_)
+				return false;
+		}
 		obs_source_frame frame = {};
 		frame.data[0] = stored.pixels.data();
 		frame.linesize[0] = stored.stride;
@@ -802,8 +829,10 @@ private:
 						blog(LOG_WARNING, "[OBS Sport Replay Player] Cannot restart without a selected file");
 						break;
 					}
+					if (active_token_)
+						active_token_->requestCancellation();
 					++generation_;
-					obs_source_output_video(source_, nullptr);
+					clear_output_pending_ = true;
 					return true;
 				}
 				break;
@@ -842,14 +871,33 @@ private:
 			return;
 		}
 
+		auto token = std::make_shared<replaycore::CancellationToken>();
+		{
+			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_)
+				return;
+			active_token_ = token;
+			active_token_generation_ = generation;
+		}
+		auto clear_token = [this, token, generation](void *) noexcept {
+			std::lock_guard lock(mutex_);
+			if (active_token_ == token && active_token_generation_ == generation)
+				active_token_.reset();
+		};
+		std::unique_ptr<void, decltype(clear_token)> token_cleanup(nullptr, clear_token);
 		replaycore::VideoDecoder decoder;
+		decoder.setCancellationToken(token);
 		if (!decoder.openFile(path)) {
+			if (decoder.operationWasCancelled() || token->isCancellationRequested())
+				return;
 			blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 			return;
 		}
 		history_collection_active_ = true;
 		{
 			std::lock_guard lock(mutex_);
+			if (stopping_ || generation != generation_ || token->isCancellationRequested())
+				return;
 			loaded_path_ = path;
 		}
 		replaycore::PlaybackController clock;
@@ -923,7 +971,7 @@ private:
 				StoredFrame *previous = previous_cached_frame();
 				if (previous && first_media_pts_) {
 					reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
-					if (!output_cached_frame(clock, *previous, std::nullopt, true))
+					if (!output_cached_frame(clock, *previous, std::nullopt, true, generation))
 						return;
 				}
 				continue;
@@ -972,7 +1020,7 @@ private:
 					StoredFrame *previous = previous_cached_frame();
 					if (previous && first_media_pts_) {
 						reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
-						if (!output_cached_frame(clock, *previous, std::nullopt, true))
+						if (!output_cached_frame(clock, *previous, std::nullopt, true, generation))
 							return;
 					}
 					continue;
@@ -980,28 +1028,35 @@ private:
 				cached_frame = cached_frame_id ? find_history_frame(*cached_frame_id) : nullptr;
 				if (!cached_frame)
 					continue;
-				if (!output_cached_frame(clock, *cached_frame, target, stepping_frame))
+				if (!output_cached_frame(clock, *cached_frame, target, stepping_frame, generation))
 					return;
 				continue;
 			}
 			if (!use_pending_decoded_frame) {
 				const auto result = decoder.readNextFrame();
 				if (result != replaycore::VideoDecoder::ReadResult::Frame) {
+					if (decoder.operationWasCancelled() || token->isCancellationRequested())
+						return;
 					if (result == replaycore::VideoDecoder::ReadResult::Error)
 						blog(LOG_WARNING, "[OBS Sport Replay Player] %s: %s", path.c_str(), decoder.lastError().c_str());
 					else if (!presented)
 						blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Video contains no valid frames", path.c_str());
 					if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
-						std::lock_guard lock(mutex_);
-						if (stopping_ || generation != generation_)
-							return;
-						if (stepping_frame)
-							return;
-						if (loop_playback_ && presented) {
-							++generation_;
-						} else if (clear_at_eof_) {
-							obs_source_output_video(source_, nullptr);
+						bool clear_video = false;
+						{
+							std::lock_guard lock(mutex_);
+							if (stopping_ || generation != generation_)
+								return;
+							if (stepping_frame)
+								return;
+							if (loop_playback_ && presented) {
+								++generation_;
+							} else if (clear_at_eof_) {
+								clear_video = true;
+							}
 						}
+						if (clear_video)
+							publish_clear();
 					}
 					return;
 				}
@@ -1012,6 +1067,8 @@ private:
 				}
 				if (decoded->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))
 					continue;
+				if (decoder.operationWasCancelled() || token->isCancellationRequested())
+					return;
 
 				std::string error;
 				if (!convert_frame(decoded, image, scaler, error)) {
@@ -1076,12 +1133,21 @@ private:
 				StoredFrame *previous = previous_cached_frame();
 				if (previous && first_media_pts_) {
 					reconcile_dynamic_schedule(clock, std::max(0.0, previous->pts - *first_media_pts_));
-					if (!output_cached_frame(clock, *previous, std::nullopt, true))
+					if (!output_cached_frame(clock, *previous, std::nullopt, true, generation))
 						return;
 				}
 				continue;
 			}
 			apply_due_events(clock, *target);
+			if (decoder.operationWasCancelled() || token->isCancellationRequested())
+				return;
+			std::lock_guard publication_lock(publication_mutex_);
+			{
+				std::lock_guard state_lock(mutex_);
+				if (stopping_ || generation != generation_ || active_token_ != token ||
+					token->isCancellationRequested())
+					return;
+			}
 			if (last_output_timestamp_ == std::numeric_limits<uint64_t>::max()) {
 			blog(LOG_ERROR, "[OBS Sport Replay Player] Output timestamp overflow");
 				return;
@@ -1121,6 +1187,7 @@ private:
 			for (;;) {
 				std::string path;
 				uint64_t generation;
+				bool clear_output;
 				{
 					std::unique_lock lock(mutex_);
 					changed_.wait(lock, [&] {
@@ -1137,7 +1204,11 @@ private:
 					generation = generation_;
 					handled = generation;
 					path = path_;
+					clear_output = clear_output_pending_;
+					clear_output_pending_ = false;
 				}
+				if (clear_output)
+					publish_clear();
 				reset_playback_navigation_state();
 				if (path.empty()) {
 					history_collection_active_ = false;
@@ -1159,9 +1230,12 @@ private:
 
 	obs_source_t *source_;
 	mutable std::mutex mutex_;
+	std::mutex publication_mutex_;
 	std::condition_variable changed_;
 	std::string path_;
 	std::string loaded_path_;
+	std::shared_ptr<replaycore::CancellationToken> active_token_;
+	uint64_t active_token_generation_ = 0;
 	std::array<Command, 128> commands_{};
 	size_t command_head_ = 0;
 	size_t command_count_ = 0;
@@ -1200,6 +1274,7 @@ private:
 	bool schedule_initialized_ = false;
 	uint64_t file_generation_ = 0;
 	uint64_t generation_ = 0;
+	bool clear_output_pending_ = false;
 	uint64_t last_output_timestamp_ = 0;
 	bool stopping_ = false;
 	bool loop_playback_ = false;
