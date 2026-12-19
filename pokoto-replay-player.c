@@ -186,36 +186,97 @@ static void replay_player_destroy(void *data)
 	bfree(player);
 }
 
+static bool media_properties_modified(obs_properties_t *properties, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	UNUSED_PARAMETER(settings);
+	obs_property_t *file = obs_properties_get(properties, "file");
+	if (file)
+		obs_property_set_enabled(file, !obs_data_get_bool(settings, auto_play_latest_key));
+	return true;
+}
+
+static bool playback_speed_properties_modified(obs_properties_t *properties, obs_property_t *property,
+										 obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	const bool dynamic_enabled = obs_data_get_bool(settings, dynamic_speed_enabled_key);
+	obs_property_t *fixed_speed = obs_properties_get(properties, fixed_speed_key);
+	if (fixed_speed)
+		obs_property_set_enabled(fixed_speed, !dynamic_enabled);
+	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
+		const bool event_enabled = dynamic_enabled &&
+			obs_data_get_bool(settings, dynamic_event_enabled_keys[i]);
+		obs_property_t *enabled = obs_properties_get(properties, dynamic_event_enabled_keys[i]);
+		obs_property_t *time = obs_properties_get(properties, dynamic_event_time_keys[i]);
+		obs_property_t *speed = obs_properties_get(properties, dynamic_event_speed_keys[i]);
+		if (enabled)
+			obs_property_set_enabled(enabled, dynamic_enabled);
+		if (time)
+			obs_property_set_enabled(time, event_enabled);
+		if (speed)
+			obs_property_set_enabled(speed, event_enabled);
+	}
+	return true;
+}
+
 static obs_properties_t *replay_player_properties(void *data)
 {
 	obs_properties_t *properties = obs_properties_create();
-	obs_properties_add_path(properties, "file", "MP4 file", OBS_PATH_FILE, "MP4 files (*.mp4);;All files (*.*)", NULL);
+	obs_properties_t *media_properties = obs_properties_create();
+	obs_property_t *auto_play_latest =
+		obs_properties_add_bool(media_properties, auto_play_latest_key, "Auto-play latest replay");
+	obs_property_set_long_description(auto_play_latest, "Automatically loads the latest saved OBS replay.");
 	char loaded_path[32768];
 	const char *loaded_description = "No media loaded";
 	if (data && replay_frame_worker_copy_loaded_path(((struct replay_player *)data)->worker, loaded_path,
 									 sizeof(loaded_path)))
 		loaded_description = loaded_path;
 	obs_property_t *loaded_replay =
-		obs_properties_add_text(properties, loaded_replay_key, "Currently loaded replay", OBS_TEXT_INFO);
+		obs_properties_add_text(media_properties, loaded_replay_key, "Currently loaded replay", OBS_TEXT_INFO);
 	obs_property_set_long_description(loaded_replay, loaded_description);
 	obs_property_text_set_info_word_wrap(loaded_replay, true);
-	obs_properties_add_bool(properties, auto_play_latest_key, "Auto-play latest replay");
-	obs_properties_add_bool(properties, loop_playback_key, "Loop playback");
-	obs_properties_add_bool(properties, clear_at_eof_key, "Clear video when playback ends");
-	obs_properties_add_bool(properties, close_when_inactive_key, "Close media when source becomes inactive");
-	obs_properties_add_int_slider(properties, fixed_speed_key, "Fixed Speed (%)", 20, 100, 5);
+	obs_property_t *file = obs_properties_add_path(media_properties, "file", "MP4 file", OBS_PATH_FILE,
+										"MP4 files (*.mp4);;All files (*.*)", NULL);
+	obs_property_set_long_description(file, "Select a video for manual playback.");
+	obs_property_t *loop_playback = obs_properties_add_bool(media_properties, loop_playback_key, "Loop playback");
+	obs_property_set_long_description(loop_playback, "Repeats the video when it ends.");
+	obs_property_t *clear_at_eof =
+		obs_properties_add_bool(media_properties, clear_at_eof_key, "Clear video when playback ends");
+	obs_property_set_long_description(clear_at_eof, "Clears the video when playback ends.");
+	obs_property_t *close_when_inactive =
+		obs_properties_add_bool(media_properties, close_when_inactive_key, "Close media when source becomes inactive");
+	obs_property_set_long_description(close_when_inactive, "Releases media resources when inactive.");
+	obs_property_set_modified_callback(auto_play_latest, media_properties_modified);
+	obs_properties_add_group(properties, "media_replay_section", "Media & Replay", OBS_GROUP_NORMAL,
+						 media_properties);
+
 	obs_properties_t *dynamic_properties = obs_properties_create();
-	obs_properties_add_bool(dynamic_properties, dynamic_speed_enabled_key, "Enable Dynamic Speed");
+	obs_property_t *fixed_speed = obs_properties_add_int_slider(dynamic_properties, fixed_speed_key,
+															 "Fixed Speed (%)", 20, 100, 5);
+	obs_property_set_long_description(fixed_speed, "Sets the normal playback speed (20-100%).");
+	obs_property_t *dynamic_speed_enabled =
+		obs_properties_add_bool(dynamic_properties, dynamic_speed_enabled_key, "Enable Dynamic Speed");
+	obs_property_set_long_description(dynamic_speed_enabled, "Automatically changes speed at video timestamps.");
 	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i) {
 		char label[32];
 		snprintf(label, sizeof(label), "Event %zu Enabled", i + 1);
-		obs_properties_add_bool(dynamic_properties, dynamic_event_enabled_keys[i], label);
+		obs_property_t *event_enabled = obs_properties_add_bool(dynamic_properties, dynamic_event_enabled_keys[i], label);
+		obs_property_set_long_description(event_enabled, "Enables this scheduled speed change.");
 		snprintf(label, sizeof(label), "Event %zu Time (seconds)", i + 1);
-		obs_properties_add_int(dynamic_properties, dynamic_event_time_keys[i], label, 0, 3600, 1);
+		obs_property_t *event_time =
+			obs_properties_add_int(dynamic_properties, dynamic_event_time_keys[i], label, 0, 3600, 1);
+		obs_property_set_long_description(event_time, "Video position in seconds.");
 		snprintf(label, sizeof(label), "Event %zu Speed (%%)", i + 1);
-		obs_properties_add_int_slider(dynamic_properties, dynamic_event_speed_keys[i], label, 20, 100, 5);
+		obs_property_t *event_speed =
+			obs_properties_add_int_slider(dynamic_properties, dynamic_event_speed_keys[i], label, 20, 100, 5);
+		obs_property_set_long_description(event_speed, "Playback speed applied at this position.");
 	}
-	obs_properties_add_group(properties, "dynamic_speed_section", "Dynamic Speed", OBS_GROUP_NORMAL,
+	obs_property_set_modified_callback(dynamic_speed_enabled, playback_speed_properties_modified);
+	for (size_t i = 0; i < REPLAY_FRAME_WORKER_EVENT_COUNT; ++i)
+		obs_property_set_modified_callback(obs_properties_get(dynamic_properties, dynamic_event_enabled_keys[i]),
+											 playback_speed_properties_modified);
+	obs_properties_add_group(properties, "playback_speed_section", "Playback Speed", OBS_GROUP_NORMAL,
 					 dynamic_properties);
 	return properties;
 }
