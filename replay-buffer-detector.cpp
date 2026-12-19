@@ -133,7 +133,6 @@ private:
 		obs_remove_tick_callback(discovery_tick, this);
 		signal_handler_connect(signals, "saved", saved_signal, this);
 		signal_handler_connect(signals, "stop", stop_signal, this);
-		blog(LOG_INFO, "%s attached to Replay Buffer output", detector_log_prefix);
 	}
 
 	void schedule_discovery()
@@ -152,7 +151,6 @@ private:
 	static void saved_signal(void *param, calldata_t *data)
 	{
 		ReplayBufferDetector *detector = static_cast<ReplayBufferDetector *>(param);
-		blog(LOG_INFO, "%s received Replay Buffer saved event", detector_log_prefix);
 		obs_output_t *output = nullptr;
 		proc_handler_t *proc = nullptr;
 		{
@@ -175,11 +173,9 @@ private:
 		} else {
 			const char *path = calldata_string(&replay_data, "path");
 			if (path && *path) {
-				blog(LOG_INFO, "%s get_last_replay returned path: %s", detector_log_prefix, path);
 				std::lock_guard<std::mutex> lock(detector->mutex_);
 				if (!detector->stopping_) {
 					detector->latest_path_ = path;
-					blog(LOG_INFO, "%s copied completed replay path into protected storage", detector_log_prefix);
 				}
 			} else {
 				blog(LOG_WARNING, "%s get_last_replay returned an empty or invalid path", detector_log_prefix);
