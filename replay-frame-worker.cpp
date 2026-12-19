@@ -51,6 +51,10 @@ struct StoredFrame {
 constexpr int MinimumHistoryMemoryMb = 32;
 constexpr int MaximumHistoryMemoryMb = 512;
 constexpr int DefaultHistoryMemoryMb = 256;
+// Conservative charge for the deque node and amortized container bookkeeping.
+// The C++ allocator's private heap overhead is implementation-dependent and is
+// not directly measurable through std::deque.
+constexpr size_t HistoryContainerOverheadBytes = 4096;
 
 int clamp_history_memory_mb(int memory_mb)
 {
@@ -351,7 +355,10 @@ private:
 
 	static bool history_entry_bytes(const StoredFrame &frame, size_t &result) noexcept
 	{
-		return checked_add_size(sizeof(StoredFrame), frame.pixels.capacity(), result);
+		size_t with_metadata = 0;
+		if (!checked_add_size(sizeof(StoredFrame), frame.pixels.capacity(), with_metadata))
+			return false;
+		return checked_add_size(with_metadata, HistoryContainerOverheadBytes, result);
 	}
 
 	void retain_presented_frame(const Image &image, double pts, std::optional<double> duration)
@@ -359,9 +366,24 @@ private:
 		if (!frame_history_enabled_active_ || !history_collection_active_)
 			return;
 
+		StoredFrame stored;
+		try {
+			stored.pixels.assign(image.pixels.begin(), image.pixels.end());
+		} catch (const std::exception &error) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not allocate frame history pixels: %s", error.what());
+			return;
+		} catch (...) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not allocate frame history pixels");
+			return;
+		}
+		stored.width = static_cast<uint32_t>(image.width);
+		stored.height = static_cast<uint32_t>(image.height);
+		stored.stride = static_cast<uint32_t>(image.stride);
+		stored.format = VIDEO_FORMAT_RGBA;
+		stored.pts = pts;
+		stored.duration = duration;
 		size_t candidate_bytes = 0;
-		if (!checked_add_size(sizeof(StoredFrame), image.pixels.size(), candidate_bytes) ||
-			candidate_bytes > history_budget_bytes_)
+		if (!history_entry_bytes(stored, candidate_bytes) || candidate_bytes > history_budget_bytes_)
 			return;
 
 		while (!history_.empty() && history_used_bytes_ > history_budget_bytes_ - candidate_bytes) {
@@ -374,21 +396,19 @@ private:
 			history_.pop_front();
 		}
 
-		StoredFrame stored;
-		stored.pixels.assign(image.pixels.begin(), image.pixels.end());
-		stored.width = static_cast<uint32_t>(image.width);
-		stored.height = static_cast<uint32_t>(image.height);
-		stored.stride = static_cast<uint32_t>(image.stride);
-		stored.format = VIDEO_FORMAT_RGBA;
-		stored.pts = pts;
-		stored.duration = duration;
-		size_t actual_bytes = 0;
-		if (!history_entry_bytes(stored, actual_bytes) ||
-			actual_bytes > history_budget_bytes_ ||
-			history_used_bytes_ > history_budget_bytes_ - actual_bytes)
+		if (history_used_bytes_ > history_budget_bytes_ - candidate_bytes)
 			return;
-		history_used_bytes_ += actual_bytes;
-		history_.push_back(std::move(stored));
+
+		try {
+			history_.push_back(std::move(stored));
+		} catch (const std::exception &error) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history: %s", error.what());
+			return;
+		} catch (...) {
+			blog(LOG_WARNING, "[OBS Sport Replay Player] Could not retain presented frame for history");
+			return;
+		}
+		history_used_bytes_ += candidate_bytes;
 	}
 
 	bool apply_commands(replaycore::PlaybackController &clock, bool playing)
