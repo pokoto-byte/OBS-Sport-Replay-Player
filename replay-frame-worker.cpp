@@ -193,6 +193,7 @@ public:
 		std::string next = path ? path : "";
 		{
 			std::lock_guard lock(mutex_);
+			reset_media_snapshot_locked();
 			path_ = std::move(next);
 			++file_generation_;
 			++generation_;
@@ -221,6 +222,24 @@ public:
 		std::copy(loaded_path_.begin(), loaded_path_.end(), buffer);
 		buffer[loaded_path_.size()] = '\0';
 		return true;
+	}
+
+	int64_t media_get_duration() const noexcept
+	{
+		std::lock_guard lock(mutex_);
+		return seconds_to_milliseconds(media_duration_seconds_);
+	}
+
+	int64_t media_get_time() const noexcept
+	{
+		std::lock_guard lock(mutex_);
+		return seconds_to_milliseconds(media_position_seconds_);
+	}
+
+	enum obs_media_state media_get_state() const noexcept
+	{
+		std::lock_guard lock(mutex_);
+		return media_state_;
 	}
 
 	void configure(bool loop_playback, bool clear_at_eof, bool dynamic_speed_enabled,
@@ -288,6 +307,43 @@ public:
 	}
 
 private:
+	static int64_t seconds_to_milliseconds(const std::optional<double> &seconds) noexcept
+	{
+		if (!seconds || !std::isfinite(*seconds) || *seconds < 0)
+			return 0;
+		const double milliseconds = *seconds * 1000.0;
+		if (!std::isfinite(milliseconds) || milliseconds >= static_cast<double>(std::numeric_limits<int64_t>::max()))
+			return std::numeric_limits<int64_t>::max();
+		return static_cast<int64_t>(std::llround(milliseconds));
+	}
+
+	void reset_media_snapshot_locked() noexcept
+	{
+		media_duration_seconds_.reset();
+		media_position_seconds_.reset();
+		media_state_ = OBS_MEDIA_STATE_NONE;
+		media_ended_signal_emitted_ = false;
+	}
+
+	void set_media_position(double pts) noexcept
+	{
+		if (!std::isfinite(pts))
+			return;
+		std::lock_guard lock(mutex_);
+		if (!first_media_pts_ || !std::isfinite(*first_media_pts_))
+			return;
+		media_position_seconds_ = std::max(0.0, pts - *first_media_pts_);
+	}
+
+	void set_media_duration(const std::optional<double> &duration) noexcept
+	{
+		std::lock_guard lock(mutex_);
+		if (duration && std::isfinite(*duration) && *duration >= 0)
+			media_duration_seconds_ = *duration;
+		else
+			media_duration_seconds_.reset();
+	}
+
 	struct Command {
 		CommandType type = CommandType::SetSpeed;
 		int value = 0;
@@ -760,6 +816,7 @@ private:
 		obs_source_output_video(source_, &frame);
 		last_output_timestamp_ = frame.timestamp;
 		clock.framePresented(stored.duration);
+		set_media_position(stored.pts);
 		if (rebase_after &&
 			!clock.rebaseToPresentedFrame(stored.pts, stored.duration,
 				replaycore::PlaybackController::Clock::now())) {
@@ -808,20 +865,28 @@ private:
 				clock.changeSpeed(command.value);
 				break;
 			case CommandType::TogglePause:
-				if (playing && command.file_generation == file_generation_)
+				if (playing && command.file_generation == file_generation_) {
 					clock.togglePause();
+					media_state_ = clock.paused() ? OBS_MEDIA_STATE_PAUSED : OBS_MEDIA_STATE_PLAYING;
+				}
 				break;
 			case CommandType::NextFrame:
-				if (playing && command.file_generation == file_generation_)
+				if (playing && command.file_generation == file_generation_) {
 					pending_navigation_command_ = CommandType::NextFrame;
+					media_state_ = OBS_MEDIA_STATE_PAUSED;
+				}
 				return false;
 			case CommandType::PreviousFrame:
-				if (playing && command.file_generation == file_generation_)
+				if (playing && command.file_generation == file_generation_) {
 					pending_navigation_command_ = CommandType::PreviousFrame;
+					media_state_ = OBS_MEDIA_STATE_PAUSED;
+				}
 				return false;
 			case CommandType::JumpBack2s:
-				if (playing && command.file_generation == file_generation_)
+				if (playing && command.file_generation == file_generation_) {
 					pending_instant_jump_ = true;
+					media_state_ = OBS_MEDIA_STATE_PAUSED;
+				}
 				return false;
 			case CommandType::Restart:
 				if (command.file_generation == file_generation_) {
@@ -832,6 +897,7 @@ private:
 					if (active_token_)
 						active_token_->requestCancellation();
 					++generation_;
+					reset_media_snapshot_locked();
 					clear_output_pending_ = true;
 					return true;
 				}
@@ -899,6 +965,11 @@ private:
 			if (stopping_ || generation != generation_ || token->isCancellationRequested())
 				return;
 			loaded_path_ = path;
+		}
+		set_media_duration(decoder.durationSeconds());
+		{
+			std::lock_guard lock(mutex_);
+			media_state_ = OBS_MEDIA_STATE_PLAYING;
 		}
 		replaycore::PlaybackController clock;
 		{
@@ -1043,6 +1114,7 @@ private:
 						blog(LOG_WARNING, "[OBS Sport Replay Player] %s: Video contains no valid frames", path.c_str());
 					if (result == replaycore::VideoDecoder::ReadResult::EndOfFile) {
 						bool clear_video = false;
+						bool emit_media_ended = false;
 						{
 							std::lock_guard lock(mutex_);
 							if (stopping_ || generation != generation_)
@@ -1051,10 +1123,21 @@ private:
 								return;
 							if (loop_playback_ && presented) {
 								++generation_;
-							} else if (clear_at_eof_) {
-								clear_video = true;
+								media_position_seconds_ = 0.0;
+								media_state_ = OBS_MEDIA_STATE_PLAYING;
+							} else {
+								media_position_seconds_ = media_duration_seconds_;
+								media_state_ = OBS_MEDIA_STATE_ENDED;
+								if (!media_ended_signal_emitted_) {
+									media_ended_signal_emitted_ = true;
+									emit_media_ended = true;
+								}
 							}
+							if (clear_at_eof_)
+								clear_video = true;
 						}
+						if (emit_media_ended)
+							obs_source_media_ended(source_);
 						if (clear_video)
 							publish_clear();
 					}
@@ -1108,6 +1191,7 @@ private:
 					const auto command = *pending_navigation_command_;
 					pending_navigation_command_.reset();
 					clock.pause();
+					media_state_ = OBS_MEDIA_STATE_PAUSED;
 					if (command == CommandType::PreviousFrame)
 						previous_during_wait = true;
 					else
@@ -1163,6 +1247,7 @@ private:
 			obs_source_output_video(source_, &frame);
 			last_output_timestamp_ = frame.timestamp;
 			clock.framePresented(frame_duration);
+			set_media_position(frame_pts);
 			if (stepping_frame &&
 				!clock.rebaseToPresentedFrame(frame_pts, frame_duration, replaycore::PlaybackController::Clock::now())) {
 				blog(LOG_WARNING, "[OBS Sport Replay Player] Could not rebase clock after next-frame step");
@@ -1265,6 +1350,10 @@ private:
 	std::optional<double> logical_video_position_pts_;
 	std::optional<double> decoder_frontier_pts_;
 	std::optional<double> first_media_pts_;
+	std::optional<double> media_duration_seconds_;
+	std::optional<double> media_position_seconds_;
+	enum obs_media_state media_state_ = OBS_MEDIA_STATE_NONE;
+	bool media_ended_signal_emitted_ = false;
 	bool active_dynamic_enabled_ = false;
 	std::array<replay_frame_worker_event, REPLAY_FRAME_WORKER_EVENT_COUNT> active_dynamic_events_{};
 	std::array<ScheduledEvent, REPLAY_FRAME_WORKER_EVENT_COUNT> scheduled_events_{};
@@ -1281,6 +1370,36 @@ private:
 	bool clear_at_eof_ = true;
 	std::thread thread_;
 };
+}
+
+extern "C" int64_t replay_frame_worker_media_get_duration(void *worker)
+{
+	try {
+		return static_cast<FrameWorker *>(worker)->media_get_duration();
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not read media duration: %s", error.what());
+		return 0;
+	}
+}
+
+extern "C" int64_t replay_frame_worker_media_get_time(void *worker)
+{
+	try {
+		return static_cast<FrameWorker *>(worker)->media_get_time();
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not read media position: %s", error.what());
+		return 0;
+	}
+}
+
+extern "C" enum obs_media_state replay_frame_worker_media_get_state(void *worker)
+{
+	try {
+		return static_cast<FrameWorker *>(worker)->media_get_state();
+	} catch (const std::exception &error) {
+		blog(LOG_ERROR, "[OBS Sport Replay Player] Could not read media state: %s", error.what());
+		return OBS_MEDIA_STATE_NONE;
+	}
 }
 
 extern "C" void replay_frame_worker_configure(

@@ -49,6 +49,21 @@ static const char *replay_player_get_name(void *type_data)
 	return "OBS Sport Replay Player";
 }
 
+static int64_t replay_player_media_get_duration(void *data)
+{
+	return replay_frame_worker_media_get_duration(((struct replay_player *)data)->worker);
+}
+
+static int64_t replay_player_media_get_time(void *data)
+{
+	return replay_frame_worker_media_get_time(((struct replay_player *)data)->worker);
+}
+
+static enum obs_media_state replay_player_media_get_state(void *data)
+{
+	return replay_frame_worker_media_get_state(((struct replay_player *)data)->worker);
+}
+
 static void speed_up_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	UNUSED_PARAMETER(id);
@@ -383,7 +398,7 @@ bool obs_module_load(void)
 	struct obs_source_info info = {0};
 	info.id = "obs_sport_replay_player";
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_ASYNC_VIDEO;
+	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CONTROLLABLE_MEDIA;
 	info.get_name = replay_player_get_name;
 	info.create = replay_player_create;
 	info.destroy = replay_player_destroy;
@@ -392,6 +407,9 @@ bool obs_module_load(void)
 	info.activate = replay_player_activate;
 	info.deactivate = replay_player_deactivate;
 	info.get_properties = replay_player_properties;
+	info.media_get_duration = replay_player_media_get_duration;
+	info.media_get_time = replay_player_media_get_time;
+	info.media_get_state = replay_player_media_get_state;
 	obs_register_source(&info);
 	return true;
 }
