@@ -1,12 +1,14 @@
 #include <obs-module.h>
 #include <stdio.h>
 #include <string.h>
+#include "osrc-external-replay.h"
 #include "replay-frame-worker.h"
 #include "replay-buffer-detector.h"
 
 OBS_DECLARE_MODULE()
 
 struct replay_player {
+	obs_source_t *source;
 	void *worker;
 	bool auto_play_latest;
 	bool loop_playback;
@@ -126,6 +128,7 @@ static void replay_player_update(void *data, obs_data_t *settings)
 	const bool was_auto_play_latest = player->auto_play_latest;
 	const char *path = obs_data_get_string(settings, "file");
 	player->auto_play_latest = obs_data_get_bool(settings, auto_play_latest_key);
+	osrc_external_replay_update_config(player->source, player->auto_play_latest, true);
 	player->loop_playback = obs_data_get_bool(settings, loop_playback_key);
 	player->clear_at_eof = obs_data_get_bool(settings, clear_at_eof_key);
 	player->close_when_inactive = obs_data_get_bool(settings, close_when_inactive_key);
@@ -196,11 +199,13 @@ static void replay_player_activate(void *data)
 	} else {
 		replay_frame_worker_update(player->worker, player->manual_path ? player->manual_path : "");
 	}
+	osrc_external_replay_activate(player->source);
 }
 
 static void replay_player_deactivate(void *data)
 {
 	struct replay_player *player = data;
+	osrc_external_replay_deactivate(player->source);
 	replay_frame_worker_clear_history(player->worker);
 	if (player->auto_play_latest || player->close_when_inactive)
 		replay_frame_worker_update(player->worker, "");
@@ -214,6 +219,8 @@ static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
 		bfree(player);
 		return NULL;
 	}
+	player->source = source;
+	osrc_external_replay_register_source(source, player->worker);
 	player->speed_up = obs_hotkey_register_source(source, "PokotoReplayPlayer.SpeedUp", "Speed Up",
 							 speed_up_hotkey, player);
 	player->speed_down = obs_hotkey_register_source(source, "PokotoReplayPlayer.SpeedDown", "Speed Down",
@@ -241,6 +248,7 @@ static void *replay_player_create(obs_data_t *settings, obs_source_t *source)
 static void replay_player_destroy(void *data)
 {
 	struct replay_player *player = data;
+	osrc_external_replay_unregister_source(player->source);
 	obs_hotkey_unregister(player->speed_up);
 	obs_hotkey_unregister(player->speed_down);
 	obs_hotkey_unregister(player->pause_resume);
@@ -414,7 +422,13 @@ bool obs_module_load(void)
 	return true;
 }
 
+void obs_module_post_load(void)
+{
+	osrc_external_replay_register_vendor();
+}
+
 void obs_module_unload(void)
 {
+	osrc_external_replay_shutdown();
 	replay_buffer_detector_stop();
 }

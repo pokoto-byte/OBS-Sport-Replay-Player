@@ -125,4 +125,4 @@ Commands are processed in order. The command queue is bounded to 128 entries. If
 - Only OBS Studio 33.0.3 x64 has been used for building. Other OBS versions have not been verified.
 - This plugin has not been certified for production use.
 - Animated Rewind is not included. It was experimental and was removed.
-- OSRC is a separate future project and is not part of this plugin.
+- The OBS WebSocket vendor `PokotoReplayPlayer` exposes `LoadTemporaryReplay` for sources with **Auto-play latest replay** enabled. Requests for inactive sources are applied when the source activates; active sources load the selected replay immediately.

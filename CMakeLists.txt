@@ -13,6 +13,7 @@ set(REPLAYCORE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../PokotoReplayPlayer/Re
 
 foreach(required_file
 	"${OBS_SOURCE_DIR}/libobs/obs-module.h"
+    "${OBS_SOURCE_DIR}/plugins/obs-websocket/lib/obs-websocket-api.h"
 	"${OBS_SDK_DIR}/obsconfig.h"
 	"${OBS_SDK_DIR}/obs.lib")
   if(NOT EXISTS "${required_file}")
@@ -52,10 +53,15 @@ target_link_libraries(ReplayCoreOBS PRIVATE
   "${OBS_DEPENDENCIES_DIR}/lib/avcodec.lib"
   "${OBS_DEPENDENCIES_DIR}/lib/avutil.lib")
 
-add_library(pokoto-replay-player MODULE pokoto-replay-player.c replay-frame-worker.cpp replay-buffer-detector.cpp)
+add_library(pokoto-replay-player MODULE
+  pokoto-replay-player.c
+  replay-frame-worker.cpp
+  replay-buffer-detector.cpp
+  osrc-external-replay.cpp)
 set_target_properties(pokoto-replay-player PROPERTIES PREFIX "" OUTPUT_NAME "obs-sport-replay-player")
 target_include_directories(pokoto-replay-player PRIVATE
   "${OBS_SOURCE_DIR}/libobs"
+  "${OBS_SOURCE_DIR}/plugins/obs-websocket/lib"
   "${OBS_SOURCE_DIR}/deps/w32-pthreads"
   "${OBS_SDK_DIR}"
   "${OBS_DEPENDENCIES_DIR}/include")
