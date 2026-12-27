@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.28)
-project(PokotoReplayPlugin VERSION 1.0.0 LANGUAGES C CXX)
+project(PokotoReplayPlugin VERSION 1.1.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
    OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
   message(FATAL_ERROR "PokotoReplayPlugin requires MSVC targeting Windows x64.")
 endif()
+
+enable_language(RC)
 
 set(OBS_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../OBS-Studio-33.0.3-Sources")
 set(OBS_SDK_DIR "${CMAKE_CURRENT_LIST_DIR}/../OBS-SDK")
@@ -57,7 +59,8 @@ add_library(pokoto-replay-player MODULE
   pokoto-replay-player.c
   replay-frame-worker.cpp
   replay-buffer-detector.cpp
-  osrc-external-replay.cpp)
+  osrc-external-replay.cpp
+  obs-sport-replay-player.rc)
 set_target_properties(pokoto-replay-player PROPERTIES PREFIX "" OUTPUT_NAME "obs-sport-replay-player")
 target_include_directories(pokoto-replay-player PRIVATE
   "${OBS_SOURCE_DIR}/libobs"

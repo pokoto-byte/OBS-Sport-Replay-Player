@@ -1,5 +1,7 @@
 # OBS Sport Replay Player
 
+OSRP version: 1.1.0
+
 OBS Sport Replay Player is an OBS Studio source plugin for replaying local MP4 files. It provides fixed or scheduled playback speed, pause and frame stepping, a short instant jump backward, optional retained-frame history, and an optional mode that loads the latest completed OBS Replay Buffer save.
 
 The plugin outputs video only. It does not output audio.
@@ -37,6 +39,19 @@ Enable **Auto-play latest replay** to disable the **MP4 file** field. When the s
 ## Replay Buffer integration
 
 When the plugin loads, it finds the OBS Replay Buffer output, listens for its completed-save signal, and records the latest completed MP4 path reported by the output. Receiving a save does not start playback and does not change Replay Buffer settings. Playback starts only through the source's activation and playback controls.
+
+## OSRC External Replay Selection
+
+External replay selection is an optional integration exposed through the OBS WebSocket vendor API v3 or newer. It is disabled by default for each source and requires **Auto-play latest replay** to be enabled. It is independent of Replay Buffer save detection; Replay Buffer integration is not required to select an external replay.
+
+The registered vendor is `PokotoReplayPlayer`, with the request `LoadTemporaryReplay`. The request takes these parameters:
+
+- `sourceUuid`: UUID of the OBS Sport Replay Player source.
+- `file`: absolute path to an existing local MP4 file.
+
+A request for an active source loads the file immediately. For an inactive source, the file is held pending and loaded when that source activates. This request does not persistently change the configured **MP4 file** or `auto_play_latest_replay` setting. Existing source hotkeys remain unchanged.
+
+Automatic reset to the latest Replay Buffer file on the next Replay Buffer saved event is not implemented as a dedicated mechanism yet.
 
 ## Fixed Speed (20-100%)
 
